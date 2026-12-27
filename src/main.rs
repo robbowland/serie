@@ -26,7 +26,7 @@ use serde::Deserialize;
 
 use crate::{
     app::{App, Ret},
-    graph::GraphImageManager,
+    graph::{CellWidthType, GraphImageManager},
 };
 
 /// Serie - A rich git commit graph in your terminal, like magic 📚
@@ -211,7 +211,11 @@ fn main() -> Result<()> {
 
         let graph = graph::calc_graph(&repository, primary_branch.as_deref()).flipped_vertically();
 
-        let cell_width_type = check::decide_cell_width_type(&graph, graph_width)?;
+        let cell_width_type = if ctx.ui_config.list.shows_graph() {
+            check::decide_cell_width_type(&graph, graph_width)?
+        } else {
+            CellWidthType::Single
+        };
 
         let graph_image_manager = GraphImageManager::new(
             &graph,

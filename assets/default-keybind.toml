@@ -33,6 +33,7 @@ search_target_toggle = ["ctrl-t"]
 ignore_case_toggle = ["ctrl-g"]
 fuzzy_toggle = ["ctrl-x"]
 mark_toggle = ["m"]
+author_toggle = ["a"]
 refresh = ["shift-r"]
 
 user_command_1 = ["d"]

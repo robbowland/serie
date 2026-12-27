@@ -264,12 +264,10 @@
                 "$ref": "#/definitions/userListColumnType"
               },
               "default": [
-                "graph",
-                "marker",
-                "subject",
-                "name",
                 "hash",
-                "date"
+                "date",
+                "name",
+                "subject"
               ]
             },
             "subject_min_width": {
@@ -718,6 +716,9 @@
           "$ref": "#/definitions/keybindArray"
         },
         "mark_toggle": {
+          "$ref": "#/definitions/keybindArray"
+        },
+        "author_toggle": {
           "$ref": "#/definitions/keybindArray"
         },
         "refresh": {

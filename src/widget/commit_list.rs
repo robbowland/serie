@@ -200,6 +200,7 @@ pub struct CommitListState<'a> {
     search_matches: Vec<SearchMatch>,
 
     marked_commit_hash: Option<CommitHash>,
+    author_column_visible: bool,
     selected: usize,
     offset: usize,
     total: usize,
@@ -236,6 +237,7 @@ impl<'a> CommitListState<'a> {
             search_input: Input::default(),
             search_matches: vec![SearchMatch::default(); total],
             marked_commit_hash: None,
+            author_column_visible: false,
             selected: 0,
             offset: 0,
             total,
@@ -267,6 +269,14 @@ impl<'a> CommitListState<'a> {
     pub fn restore_marked_commit_hash(&mut self, marked_commit_hash: Option<CommitHash>) {
         self.marked_commit_hash =
             marked_commit_hash.filter(|hash| self.commit_hash_set.contains(hash));
+    }
+
+    pub fn author_column_visible(&self) -> bool {
+        self.author_column_visible
+    }
+
+    pub fn set_author_column_visible(&mut self, visible: bool) {
+        self.author_column_visible = visible;
     }
 
     pub fn update_height(&mut self, height: usize) {
@@ -802,17 +812,26 @@ impl<'a> StatefulWidget for CommitList<'a> {
     fn render(self, area: Rect, buf: &mut Buffer, state: &mut Self::State) {
         self.update_state(area, state);
 
+        let columns: Vec<_> = self
+            .ctx
+            .ui_config
+            .list
+            .columns
+            .iter()
+            .filter(|column| **column != UserListColumnType::Name || state.author_column_visible)
+            .cloned()
+            .collect();
         let constraints = calc_cell_widths(
             area.width,
             self.ctx.ui_config.list.subject_min_width,
             state.graph_area_cell_width(),
             self.ctx.ui_config.list.name_width,
             self.ctx.ui_config.list.date_width,
-            &self.ctx.ui_config.list.columns,
+            &columns,
         );
         let chunks = Layout::horizontal(constraints).split(area);
 
-        for (i, col) in self.ctx.ui_config.list.columns.iter().enumerate() {
+        for (i, col) in columns.iter().enumerate() {
             match col {
                 UserListColumnType::Graph => {
                     self.render_graph(buf, chunks[i], state);
@@ -1431,6 +1450,42 @@ mod tests {
             state.update_height(10);
             assert_eq!(state.current_list_status(), (2, 0, 10));
             assert!(state.is_latest_selected());
+        });
+    }
+
+    #[test]
+    fn test_default_columns_show_the_author_only_when_toggled_on() {
+        with_commit_list_state(&["subject"], |state| {
+            let ctx = Rc::new(AppContext {
+                repository_path: PathBuf::from("."),
+                keybind: KeyBind::new(None),
+                core_config: CoreConfig::default(),
+                ui_config: UiConfig::default(),
+                color_theme: ColorTheme::default(),
+                image_protocol: ImageProtocol::Iterm2,
+            });
+            let rendered_row = |state: &mut CommitListState<'_>| {
+                let area = Rect::new(0, 0, 80, 1);
+                let mut buf = Buffer::empty(area);
+                CommitList::new(ctx.clone()).render(area, &mut buf, state);
+                buf.content()
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+            };
+
+            let hash_and_date_width = (7 + 2) + (10 + 2);
+            let author_width = 20 + 2;
+
+            let row = rendered_row(state);
+            assert!(row.starts_with(" 0000000  "), "{row}");
+            assert_eq!(row.find("subject"), Some(hash_and_date_width + 1));
+
+            state.set_author_column_visible(true);
+            assert_eq!(
+                rendered_row(state).find("subject"),
+                Some(hash_and_date_width + author_width + 1)
+            );
         });
     }
 

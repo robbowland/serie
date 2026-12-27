@@ -339,7 +339,9 @@ impl App<'_> {
         let [view_area, _] = split_app_areas(area);
         self.update_state(view_area);
         self.view.update_layout(view_area);
-        self.view.prepare_graph_uploads();
+        if self.ctx.ui_config.list.shows_graph() {
+            self.view.prepare_graph_uploads();
+        }
         Ok(())
     }
 

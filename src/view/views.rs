@@ -201,6 +201,7 @@ impl RefreshViewContext {
 pub struct ListRefreshViewContext {
     pub commit_hash: String,
     pub marked_commit_hash: Option<CommitHash>,
+    pub author_column_visible: bool,
     pub selected: usize,
     pub height: usize,
     pub follow_latest: bool,
@@ -219,6 +220,7 @@ impl From<&CommitListState<'_>> for ListRefreshViewContext {
         ListRefreshViewContext {
             commit_hash,
             marked_commit_hash: list_state.marked_commit_hash().cloned(),
+            author_column_visible: list_state.author_column_visible(),
             selected,
             height,
             follow_latest,

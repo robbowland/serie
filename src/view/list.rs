@@ -168,6 +168,10 @@ impl<'a> ListView<'a> {
                 UserEvent::MarkToggle => {
                     self.as_mut_list_state().toggle_mark();
                 }
+                UserEvent::AuthorToggle => {
+                    let list_state = self.as_mut_list_state();
+                    list_state.set_author_column_visible(!list_state.author_column_visible());
+                }
                 UserEvent::Refresh => {
                     self.refresh();
                 }
@@ -294,6 +298,7 @@ impl<'a> ListView<'a> {
         let ListRefreshViewContext {
             commit_hash,
             marked_commit_hash,
+            author_column_visible,
             selected,
             height,
             follow_latest,
@@ -302,6 +307,7 @@ impl<'a> ListView<'a> {
         } = list_context;
         let list_state = self.as_mut_list_state();
         list_state.restore_marked_commit_hash(marked_commit_hash.clone());
+        list_state.set_author_column_visible(*author_column_visible);
         list_state.restore_search_options(*search_options);
         list_state.reset_height(*height);
         if *follow_latest {

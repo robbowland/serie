@@ -136,9 +136,7 @@ impl<'a> RefsView<'a> {
     }
 
     fn split_areas(&self, area: Rect) -> [Rect; 2] {
-        let graph_width = self.as_list_state().graph_area_cell_width() + 1; // graph area + marker
-        let refs_width =
-            (area.width.saturating_sub(graph_width)).min(self.ctx.ui_config.refs.width);
+        let refs_width = area.width.min(self.ctx.ui_config.refs.width);
         Layout::horizontal([Constraint::Min(0), Constraint::Length(refs_width)]).areas(area)
     }
 

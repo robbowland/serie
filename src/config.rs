@@ -341,12 +341,10 @@ pub struct UiListConfig {
     pub scrolloff: u16,
     #[garde(length(min = 1))]
     #[default(vec![
-        UserListColumnType::Graph,
-        UserListColumnType::Marker,
-        UserListColumnType::Subject,
-        UserListColumnType::Name,
         UserListColumnType::Hash,
         UserListColumnType::Date,
+        UserListColumnType::Name,
+        UserListColumnType::Subject,
     ])]
     pub columns: Vec<UserListColumnType>,
     #[garde(range(min = 1))]
@@ -364,6 +362,12 @@ pub struct UiListConfig {
     #[garde(range(min = 0))]
     #[default = 20]
     pub name_width: u16,
+}
+
+impl UiListConfig {
+    pub fn shows_graph(&self) -> bool {
+        self.columns.contains(&UserListColumnType::Graph)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -499,12 +503,10 @@ mod tests {
                 list: UiListConfig {
                     scrolloff: 0,
                     columns: vec![
-                        UserListColumnType::Graph,
-                        UserListColumnType::Marker,
-                        UserListColumnType::Subject,
-                        UserListColumnType::Name,
                         UserListColumnType::Hash,
                         UserListColumnType::Date,
+                        UserListColumnType::Name,
+                        UserListColumnType::Subject,
                     ],
                     subject_min_width: 20,
                     date_format: "%Y-%m-%d".into(),
@@ -750,12 +752,10 @@ mod tests {
                 list: UiListConfig {
                     scrolloff: 0,
                     columns: vec![
-                        UserListColumnType::Graph,
-                        UserListColumnType::Marker,
-                        UserListColumnType::Subject,
-                        UserListColumnType::Name,
                         UserListColumnType::Hash,
                         UserListColumnType::Date,
+                        UserListColumnType::Name,
+                        UserListColumnType::Subject,
                     ],
                     subject_min_width: 20,
                     date_format: "%Y/%m/%d".into(),

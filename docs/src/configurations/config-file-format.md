@@ -31,7 +31,7 @@ cursor_type = "native"
 
 [ui.list]
 scrolloff = 0
-columns = ["graph", "marker", "subject", "name", "hash", "date"]
+columns = ["hash", "date", "name", "subject"]
 subject_min_width = 20
 date_format = "%Y-%m-%d"
 date_width = 10
@@ -303,7 +303,7 @@ The minimum number of visible rows to keep above and below the selected commit w
 The order and visibility of columns in the commit list.
 
 - type: `array of strings` (enum)
-- default: `["graph", "marker", "subject", "name", "hash", "date"]`
+- default: `["hash", "date", "name", "subject"]`
 - possible values:
   - `graph`
   - `marker`
@@ -311,6 +311,8 @@ The order and visibility of columns in the commit list.
   - `name`
   - `hash`
   - `date`
+
+The `name` column (the commit author) is hidden until the `author_toggle` key shows it. The mark set with `mark_toggle` is drawn in the `marker` column.
 
 ### `ui.list.subject_min_width`
 
