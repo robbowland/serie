@@ -12,7 +12,9 @@ use crate::{
     app::AppContext,
     event::{AppEvent, Sender, UserEvent, UserEventWithCount},
     git::{Commit, CommitHash, Ref, Repository},
-    view::{ListRefreshViewContext, RefreshViewContext, UserCommandRefreshViewContext},
+    view::{
+        pane_height, ListRefreshViewContext, RefreshViewContext, UserCommandRefreshViewContext,
+    },
     widget::{
         commit_list::{CommitList, CommitListState},
         commit_user_command::{CommitUserCommand, CommitUserCommandState},
@@ -188,7 +190,7 @@ impl<'a> UserCommandView<'a> {
     }
 
     fn split_areas(&self, area: Rect) -> [Rect; 2] {
-        let user_command_height = (area.height - 1).min(self.ctx.ui_config.user_command.height);
+        let user_command_height = pane_height(area.height, self.ctx.ui_config.user_command.height);
         Layout::vertical([Constraint::Min(0), Constraint::Length(user_command_height)]).areas(area)
     }
 

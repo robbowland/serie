@@ -366,7 +366,7 @@ The width of a author name in the commit list.
 
 ### `ui.detail.height`
 
-The height of a commit detail area.
+The minimum height of a commit detail area, which otherwise takes two thirds of the screen.
 
 - type: `u16`
 - default: `20`
@@ -389,7 +389,7 @@ Whether to show a author/committer date in the commit list in local timezone.
 
 ### `ui.user_command.height`
 
-The height of a user command area.
+The minimum height of a user command area, which otherwise takes two thirds of the screen.
 
 - type: `u16`
 - default: `20`

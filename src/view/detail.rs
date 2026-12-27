@@ -10,7 +10,7 @@ use crate::{
     app::AppContext,
     event::{AppEvent, Sender, UserEvent, UserEventWithCount},
     git::{Commit, FileChange, Ref, Repository},
-    view::{ListRefreshViewContext, RefreshViewContext},
+    view::{pane_height, ListRefreshViewContext, RefreshViewContext},
     widget::{
         commit_detail::{CommitDetail, CommitDetailState},
         commit_list::{CommitList, CommitListState},
@@ -174,7 +174,7 @@ impl<'a> DetailView<'a> {
     }
 
     fn split_areas(&self, area: Rect) -> [Rect; 2] {
-        let detail_height = (area.height - 1).min(self.ctx.ui_config.detail.height);
+        let detail_height = pane_height(area.height, self.ctx.ui_config.detail.height);
         Layout::vertical([Constraint::Min(0), Constraint::Length(detail_height)]).areas(area)
     }
 

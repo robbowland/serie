@@ -13,7 +13,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Borders, Padding, Paragraph},
+    widgets::{Block, Padding, Paragraph},
     DefaultTerminal, Frame, Terminal,
 };
 
@@ -29,7 +29,7 @@ use crate::{
     keybind::KeyBind,
     protocol::ImageProtocol,
     search::SearchOptions,
-    view::{RefreshViewContext, View},
+    view::{pane_height, RefreshViewContext, View},
     widget::commit_list::{CommitInfo, CommitListState},
 };
 
@@ -463,7 +463,6 @@ impl App<'_> {
         };
         let paragraph = Paragraph::new(text).block(
             Block::default()
-                .borders(Borders::TOP)
                 .style(Style::default().fg(self.ctx.color_theme.divider_fg))
                 .padding(Padding::horizontal(1)),
         );
@@ -481,14 +480,14 @@ impl App<'_> {
             &self.ctx.ui_config.common.cursor_type,
         ) {
             let cursor_position = Line::raw(&message[..*cursor_byte_index]).width() as u16;
-            let (x, y) = (area.x + cursor_position + 1, area.y + 1);
+            let (x, y) = (area.x + cursor_position + 1, area.y);
             f.set_cursor_position((x, y));
         }
     }
 }
 
 fn split_app_areas(area: Rect) -> [Rect; 2] {
-    Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(area)
+    Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area)
 }
 
 fn clear_fullscreen<B: Backend>(terminal: &mut Terminal<B>) -> Result<(), B::Error> {
@@ -950,9 +949,8 @@ fn build_external_command_parameters<'a>(
     }
 
     let area_width = view_area.width.saturating_sub(4); // minus the left and right padding
-    let area_height = (view_area.height.saturating_sub(1))
-        .min(ctx.ui_config.user_command.height)
-        .saturating_sub(1); // minus the top border
+    let area_height =
+        pane_height(view_area.height, ctx.ui_config.user_command.height).saturating_sub(1); // minus the top border
     Ok(ExternalCommandParameters {
         command,
         working_dir: &ctx.repository_path,
@@ -971,7 +969,7 @@ fn build_external_command_parameters<'a>(
 
 #[cfg(test)]
 mod tests {
-    use ratatui::{backend::TestBackend, buffer::Buffer, style::Color};
+    use ratatui::{backend::TestBackend, buffer::Buffer, style::Color, widgets::Borders};
     use rstest::rstest;
 
     use super::*;

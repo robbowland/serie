@@ -14,6 +14,14 @@ use crate::{
     widget::commit_list::{CommitListState, SearchRefreshContext},
 };
 
+/// Height of the pane opened below the commit list: two thirds of the view, or the configured height
+/// when that is more, always leaving the list one row.
+pub fn pane_height(view_height: u16, configured_height: u16) -> u16 {
+    (view_height * 2 / 3)
+        .max(configured_height)
+        .min(view_height.saturating_sub(1))
+}
+
 #[derive(Debug, Default)]
 pub enum View<'a> {
     #[default]
@@ -239,4 +247,20 @@ pub struct UserCommandRefreshViewContext {
 pub struct RefsRefreshViewContext {
     pub selected: Vec<String>,
     pub opened: Vec<Vec<String>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::two_thirds_of_a_tall_view(60, 20, 40)]
+    #[case::configured_height_in_a_short_view(24, 20, 20)]
+    #[case::one_row_left_for_the_list(10, 20, 9)]
+    #[case::empty_view(0, 20, 0)]
+    fn test_pane_height(#[case] view: u16, #[case] configured: u16, #[case] expected: u16) {
+        assert_eq!(pane_height(view, configured), expected);
+    }
 }

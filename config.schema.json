@@ -319,7 +319,7 @@
           "properties": {
             "height": {
               "type": "integer",
-              "description": "The height of the commit detail area.",
+              "description": "The minimum height of the commit detail area, which otherwise takes two thirds of the screen.",
               "minimum": 1,
               "maximum": 65535,
               "default": 20
@@ -344,7 +344,7 @@
           "properties": {
             "height": {
               "type": "integer",
-              "description": "The height of the user command area.",
+              "description": "The minimum height of the user command area, which otherwise takes two thirds of the screen.",
               "default": 20
             }
           },
