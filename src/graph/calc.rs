@@ -50,6 +50,34 @@ impl EdgeType {
     pub fn is_vertically_related(&self) -> bool {
         matches!(self, EdgeType::Vertical | EdgeType::Up | EdgeType::Down)
     }
+
+    fn flipped_vertically(self) -> Self {
+        match self {
+            EdgeType::Up => EdgeType::Down,
+            EdgeType::Down => EdgeType::Up,
+            EdgeType::RightTop => EdgeType::RightBottom,
+            EdgeType::RightBottom => EdgeType::RightTop,
+            EdgeType::LeftTop => EdgeType::LeftBottom,
+            EdgeType::LeftBottom => EdgeType::LeftTop,
+            EdgeType::Vertical | EdgeType::Horizontal | EdgeType::Left | EdgeType::Right => self,
+        }
+    }
+}
+
+impl Graph<'_> {
+    /// Turns the graph upside down, which puts the newest commit on the last row.
+    pub fn flipped_vertically(mut self) -> Self {
+        let last_row = self.commits.len().saturating_sub(1);
+        self.commits.reverse();
+        self.edges.reverse();
+        for (_, pos_y) in self.commit_pos_map.values_mut() {
+            *pos_y = last_row - *pos_y;
+        }
+        for edge in self.edges.iter_mut().flatten() {
+            edge.edge_type = edge.edge_type.flipped_vertically();
+        }
+        self
+    }
 }
 
 pub fn calc_graph<'a>(repository: &'a Repository, primary_branch: Option<&str>) -> Graph<'a> {

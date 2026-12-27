@@ -272,8 +272,9 @@ impl<'a> CommitListState<'a> {
     pub fn update_height(&mut self, height: usize) {
         self.height = height;
 
-        if self.total > self.height && self.total - self.height < self.offset {
-            let diff = self.offset - (self.total - self.height);
+        let max_offset = self.total.saturating_sub(self.height);
+        if self.offset > max_offset {
+            let diff = self.offset - max_offset;
             self.selected += diff;
             self.offset -= diff;
         }
@@ -320,7 +321,7 @@ impl<'a> CommitListState<'a> {
         if let Some(target_commit) = self.selected_commit_parent_hash().cloned() {
             if self.commit_hash_set.contains(&target_commit) {
                 while target_commit.as_str() != self.selected_commit_hash().as_str() {
-                    self.select_next();
+                    self.select_prev();
                 }
             }
         }
@@ -335,6 +336,14 @@ impl<'a> CommitListState<'a> {
 
     pub fn select_prev(&mut self) {
         self.select_visible_index(self.current_selected_index().saturating_sub(1));
+    }
+
+    pub fn select_latest(&mut self) {
+        self.select_index(self.total.saturating_sub(1));
+    }
+
+    pub fn is_latest_selected(&self) -> bool {
+        self.current_selected_index() + 1 == self.total
     }
 
     pub fn select_first(&mut self) {
@@ -1407,6 +1416,22 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn test_latest_commit_sits_on_the_last_filled_row_at_any_height() {
+        with_commit_list_state(&["first", "second", "latest"], |state| {
+            state.reset_height(0); // the height is unknown until the first layout
+            state.select_latest();
+
+            state.update_height(10);
+            assert_eq!(state.current_list_status(), (2, 0, 10));
+            state.update_height(2);
+            assert_eq!(state.current_list_status(), (1, 1, 2));
+            state.update_height(10);
+            assert_eq!(state.current_list_status(), (2, 0, 10));
+            assert!(state.is_latest_selected());
+        });
     }
 
     #[test]

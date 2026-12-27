@@ -138,6 +138,7 @@ impl<'a> App<'a> {
             },
             ctx.ui_config.list.scrolloff as usize,
         );
+        commit_list_state.select_latest();
         if let InitialSelection::Head = initial_selection {
             match repository.head() {
                 Head::Branch { name } => commit_list_state.select_ref((RefKind::Branch, name)),

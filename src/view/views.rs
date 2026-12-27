@@ -203,7 +203,7 @@ pub struct ListRefreshViewContext {
     pub marked_commit_hash: Option<CommitHash>,
     pub selected: usize,
     pub height: usize,
-    pub scroll_to_top: bool,
+    pub follow_latest: bool,
     pub search_options: SearchOptions,
     pub search_context: Option<SearchRefreshContext>,
 }
@@ -211,10 +211,9 @@ pub struct ListRefreshViewContext {
 impl From<&CommitListState<'_>> for ListRefreshViewContext {
     fn from(list_state: &CommitListState) -> Self {
         let commit_hash = list_state.selected_commit_hash().as_str().into();
-        let (selected, offset, height) = list_state.current_list_status();
-        // If the selected commit is the top one and there is no offset, it means the list is already scrolled to the top.
-        // In this case, we set scroll_to_top to true to indicate that the view should be scrolled to the top after refresh.
-        let scroll_to_top = selected == 0 && offset == 0;
+        let (selected, _, height) = list_state.current_list_status();
+        // With the latest commit selected, a refresh moves the selection on to any newer commit it finds.
+        let follow_latest = list_state.is_latest_selected();
         let search_options = list_state.search_options();
         let search_context = list_state.search_refresh_context();
         ListRefreshViewContext {
@@ -222,7 +221,7 @@ impl From<&CommitListState<'_>> for ListRefreshViewContext {
             marked_commit_hash: list_state.marked_commit_hash().cloned(),
             selected,
             height,
-            scroll_to_top,
+            follow_latest,
             search_options,
             search_context,
         }

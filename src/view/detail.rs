@@ -92,10 +92,10 @@ impl<'a> DetailView<'a> {
                 self.commit_detail_state.select_last();
             }
             UserEvent::SelectDown => {
-                self.tx.send(AppEvent::SelectOlderCommit);
+                self.tx.send(AppEvent::SelectNewerCommit);
             }
             UserEvent::SelectUp => {
-                self.tx.send(AppEvent::SelectNewerCommit);
+                self.tx.send(AppEvent::SelectOlderCommit);
             }
             UserEvent::GoToParent => {
                 self.tx.send(AppEvent::SelectParentCommit);
@@ -179,11 +179,11 @@ impl<'a> DetailView<'a> {
     }
 
     pub fn select_older_commit(&mut self, repository: &Repository) {
-        self.update_selected_commit(repository, |state| state.select_next());
+        self.update_selected_commit(repository, |state| state.select_prev());
     }
 
     pub fn select_newer_commit(&mut self, repository: &Repository) {
-        self.update_selected_commit(repository, |state| state.select_prev());
+        self.update_selected_commit(repository, |state| state.select_next());
     }
 
     pub fn select_parent_commit(&mut self, repository: &Repository) {

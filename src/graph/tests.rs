@@ -5,7 +5,9 @@ use rstest::rstest;
 use rustc_hash::{FxHashMap, FxHashSet};
 use snapshot::{assert_graph_snapshots, copy_git_dir, GenerateGraphOption};
 
-use crate::{git, graph, test_support::git::GitRepository};
+use crate::{
+    color::GraphColorSet, config::GraphColorConfig, git, graph, test_support::git::GitRepository,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -3700,4 +3702,56 @@ fn primary_branch_max_count() -> TestResult {
     assert_eq!(graph_part.commit_pos_map[&m2_part.commit_hash].0, 0);
 
     Ok(())
+}
+
+#[test]
+fn flipped_vertically_mirrors_every_row() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo_path = dir.path();
+    let git = &GitRepository::new(repo_path);
+    git.init();
+    git.commit("001", "2024-01-01");
+    git.checkout_b("feature");
+    git.commit("011", "2024-01-02");
+    git.checkout("master");
+    git.commit("002", "2024-01-03");
+    git.merge(&["feature"], "2024-01-04");
+
+    let repository = git::Repository::load(repo_path, git::SortCommit::Chronological, None, true)?;
+    let upright = graph::calc_graph(&repository, None);
+    let flipped = graph::calc_graph(&repository, None).flipped_vertically();
+
+    let subjects: Vec<_> = flipped.commits.iter().map(|c| c.subject.as_str()).collect();
+    assert_eq!(subjects[..3], ["001", "011", "002"]);
+    for commit in &upright.commits {
+        let upright_row = row_image(&upright, &commit.commit_hash);
+        let flipped_row = row_image(&flipped, &commit.commit_hash);
+        // A commit's circle is centered on pixel height / 2, so rows mirror around that pixel.
+        let is_mirrored = flipped_row
+            .enumerate_pixels()
+            .filter(|(_, y, _)| *y > 0)
+            .all(|(x, y, pixel)| pixel == upright_row.get_pixel(x, upright_row.height() - y));
+        assert!(
+            is_mirrored,
+            "row of commit {} is not mirrored",
+            commit.subject
+        );
+    }
+
+    Ok(())
+}
+
+fn row_image(graph: &graph::Graph<'_>, commit_hash: &git::CommitHash) -> image::RgbaImage {
+    let graph_color_set = GraphColorSet::new(&GraphColorConfig::default());
+    let image_params =
+        graph::ImageParams::new(&graph_color_set, graph::CellWidthType::Double, false);
+    let row = graph::build_single_graph_row_image(
+        graph,
+        &image_params,
+        &mut graph::DrawingPixels::new(&image_params),
+        graph::GraphStyle::Rounded,
+        graph::GraphImageWidthMode::Fixed,
+        commit_hash,
+    );
+    image::load_from_memory(&row.bytes).unwrap().to_rgba8()
 }

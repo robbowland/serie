@@ -47,7 +47,7 @@ The default key bindings can be overridden.
 | <kbd>Ctrl-f/b</kbd>                  | Scroll page down/up             | `page_down` `page_up`           |
 | <kbd>Ctrl-d/u</kbd>                  | Scroll half page down/up        | `half_page_down` `half_page_up` |
 | <kbd>g/G</kbd>                       | Go to top/bottom                | `go_to_top` `go_to_bottom`      |
-| <kbd>J/K</kbd>                       | Select older/newer commit       | `select_down` `select_up`       |
+| <kbd>J/K</kbd>                       | Select newer/older commit       | `select_down` `select_up`       |
 | <kbd>Alt-Down</kbd> <kbd>Alt-j</kbd> | Select parent commit            | `go_to_parent`                  |
 | <kbd>m</kbd>                         | Toggle commit mark              | `mark_toggle`                   |
 | <kbd>R</kbd>                         | Refresh                         | `refresh`                       |
@@ -76,7 +76,7 @@ The default key bindings can be overridden.
 | <kbd>Ctrl-f/b</kbd>                  | Scroll page down/up         | `page_down` `page_up`           |
 | <kbd>Ctrl-d/u</kbd>                  | Scroll half page down/up    | `half_page_down` `half_page_up` |
 | <kbd>g/G</kbd>                       | Go to top/bottom            | `go_to_top` `go_to_bottom`      |
-| <kbd>J/K</kbd>                       | Select older/newer commit   | `select_down` `select_up`       |
+| <kbd>J/K</kbd>                       | Select newer/older commit   | `select_down` `select_up`       |
 | <kbd>Alt-Down</kbd> <kbd>Alt-j</kbd> | Select parent commit        | `go_to_parent`                  |
 | <kbd>m</kbd>                         | Toggle commit mark          | `mark_toggle`                   |
 | <kbd>R</kbd>                         | Refresh                     | `refresh`                       |

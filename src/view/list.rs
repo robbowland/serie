@@ -296,7 +296,7 @@ impl<'a> ListView<'a> {
             marked_commit_hash,
             selected,
             height,
-            scroll_to_top,
+            follow_latest,
             search_options,
             search_context,
         } = list_context;
@@ -304,8 +304,8 @@ impl<'a> ListView<'a> {
         list_state.restore_marked_commit_hash(marked_commit_hash.clone());
         list_state.restore_search_options(*search_options);
         list_state.reset_height(*height);
-        if *scroll_to_top {
-            list_state.select_first();
+        if *follow_latest {
+            list_state.select_latest();
         } else {
             list_state.select_commit_hash(&CommitHash::from(commit_hash.as_str()));
             list_state.restore_selected_row(*selected);

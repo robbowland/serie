@@ -209,7 +209,7 @@ fn main() -> Result<()> {
     let ret: Result<()> = (|| loop {
         let repository = git::Repository::load(&ctx.repository_path, order, max_count, mailmap)?;
 
-        let graph = graph::calc_graph(&repository, primary_branch.as_deref());
+        let graph = graph::calc_graph(&repository, primary_branch.as_deref()).flipped_vertically();
 
         let cell_width_type = check::decide_cell_width_type(&graph, graph_width)?;
 

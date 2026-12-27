@@ -100,10 +100,10 @@ impl<'a> UserCommandView<'a> {
                 self.commit_user_command_state.select_last();
             }
             UserEvent::SelectDown => {
-                self.tx.send(AppEvent::SelectOlderCommit);
+                self.tx.send(AppEvent::SelectNewerCommit);
             }
             UserEvent::SelectUp => {
-                self.tx.send(AppEvent::SelectNewerCommit);
+                self.tx.send(AppEvent::SelectOlderCommit);
             }
             UserEvent::GoToParent => {
                 self.tx.send(AppEvent::SelectParentCommit);
@@ -199,7 +199,7 @@ impl<'a> UserCommandView<'a> {
         exec_command: ExecCommandFn,
     ) {
         self.update_selected_commit(repository, view_area, exec_command, |state| {
-            state.select_next()
+            state.select_prev()
         });
     }
 
@@ -210,7 +210,7 @@ impl<'a> UserCommandView<'a> {
         exec_command: ExecCommandFn,
     ) {
         self.update_selected_commit(repository, view_area, exec_command, |state| {
-            state.select_prev()
+            state.select_next()
         });
     }
 
