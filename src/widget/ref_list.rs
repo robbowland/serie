@@ -232,9 +232,7 @@ impl StatefulWidget for RefList {
         }
 
         let item_style = Style::default().fg(self.ctx.color_theme.fg);
-        let highlight_style = Style::default()
-            .bg(self.ctx.color_theme.ref_selected_bg)
-            .fg(self.ctx.color_theme.ref_selected_fg);
+        let highlight_style = self.ctx.color_theme.ref_selected_style();
 
         for (line, row) in state
             .visible_rows

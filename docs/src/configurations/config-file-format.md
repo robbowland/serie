@@ -70,6 +70,8 @@ fg = "reset"
 bg = "reset"
 list_selected_fg = "white"
 list_selected_bg = "dark-gray"
+list_selected_bold = false
+list_selected_italic = false
 list_ref_paren_fg = "yellow"
 list_ref_branch_fg = "green"
 list_ref_remote_branch_fg = "red"
@@ -96,6 +98,8 @@ detail_file_change_delete_fg = "red"
 detail_file_change_move_fg = "magenta"
 ref_selected_fg = "white"
 ref_selected_bg = "dark-gray"
+ref_selected_bold = false
+ref_selected_italic = false
 help_block_title_fg = "green"
 help_key_fg = "yellow"
 virtual_cursor_fg = "reset"
@@ -436,7 +440,7 @@ The colors of each element of the application.
 
 Note: Graph colors are specified with `[graph.color]`.
 
-- type: `string`
+- type: `string`, or `boolean` for the `_bold` and `_italic` options
 - default: see the example above
 
 Colors should be specified in one of the following formats:

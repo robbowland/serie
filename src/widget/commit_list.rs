@@ -1068,9 +1068,7 @@ impl CommitList<'_> {
         spans.push(Span::raw(" "));
         let mut line = Line::from(spans);
         if i == state.selected {
-            line = line
-                .bg(self.ctx.color_theme.list_selected_bg)
-                .fg(self.ctx.color_theme.list_selected_fg);
+            line = line.patch_style(self.ctx.color_theme.list_selected_style());
         }
         ListItem::new(line)
     }
