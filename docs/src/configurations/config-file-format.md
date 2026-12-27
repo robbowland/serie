@@ -10,6 +10,7 @@ graph_width = "auto"
 graph_style = "rounded"
 graph_antialias = false
 initial_selection = "latest"
+hidden_refs = []
 
 [core.git]
 mailmap = false
@@ -185,6 +186,14 @@ The initial selection of commit when starting the application.
   - `head`
 
 The value specified in the command line argument takes precedence.
+
+### `core.option.hidden_refs`
+
+Glob patterns of refs to hide, along with the commits only they reach. `*` also matches `/`.
+
+- type: `array of strings`
+- default: `[]`
+- example: `["origin/bugs/*"]`
 
 ### `core.git.mailmap`
 

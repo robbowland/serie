@@ -13,6 +13,10 @@ mod view;
 mod widget;
 
 #[cfg(test)]
+#[path = "tests/hidden_refs.rs"]
+mod hidden_refs_tests;
+
+#[cfg(test)]
 #[path = "tests/mailmap.rs"]
 mod mailmap_tests;
 
@@ -207,7 +211,13 @@ fn main() -> Result<()> {
     let mut terminal = None;
 
     let ret: Result<()> = (|| loop {
-        let repository = git::Repository::load(&ctx.repository_path, order, max_count, mailmap)?;
+        let repository = git::Repository::load(
+            &ctx.repository_path,
+            order,
+            max_count,
+            mailmap,
+            &ctx.core_config.option.hidden_refs,
+        )?;
 
         let graph = graph::calc_graph(&repository, primary_branch.as_deref()).flipped_vertically();
 

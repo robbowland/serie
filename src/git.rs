@@ -5,6 +5,7 @@ use std::{
     process::{Command, Stdio},
 };
 
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use jiff::{fmt::temporal::Pieces, tz::TimeZone, ZonedDateTime};
 use rustc_hash::FxHashMap;
 
@@ -140,13 +141,16 @@ impl Repository {
         sort: SortCommit,
         max_count: Option<usize>,
         mailmap: bool,
+        hidden_refs: &[String],
     ) -> Result<Self> {
         check_git_repository(path)?;
+        let hidden_ref_globs = build_glob_set(hidden_refs)?;
 
         let (mut ref_map, head) = load_refs(path);
 
         let stashes = load_all_stashes(path, mailmap);
-        let commits = load_all_commits(path, sort, &head, &stashes, max_count, mailmap);
+        let commits =
+            load_all_commits(path, sort, &head, &stashes, max_count, mailmap, hidden_refs);
         if commits.is_empty() {
             return Err("no commits in the repository".into());
         }
@@ -159,6 +163,9 @@ impl Repository {
 
         let stash_ref_map = load_stashes_as_refs(path);
         merge_ref_maps(&mut ref_map, stash_ref_map);
+        for refs in ref_map.values_mut() {
+            refs.retain(|r| !hidden_ref_globs.is_match(r.name()));
+        }
 
         Ok(Self::new(
             path.to_path_buf(),
@@ -232,6 +239,14 @@ impl Repository {
     }
 }
 
+fn build_glob_set(patterns: &[String]) -> Result<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for pattern in patterns {
+        builder.add(Glob::new(pattern)?);
+    }
+    Ok(builder.build()?)
+}
+
 fn check_git_repository(path: &Path) -> Result<()> {
     let output = Command::new("git")
         .args(["rev-parse", "--is-inside-work-tree", "--is-bare-repository"])
@@ -265,6 +280,7 @@ fn load_all_commits(
     stashes: &[Commit],
     max_count: Option<usize>,
     mailmap: bool,
+    hidden_refs: &[String],
 ) -> Vec<Commit> {
     let mut cmd = Command::new("git");
     cmd.arg("log");
@@ -278,7 +294,11 @@ fn load_all_commits(
     .arg("-z"); // use NUL as a delimiter
 
     // exclude stashes and other refs
-    cmd.arg("--branches").arg("--remotes").arg("--tags");
+    for ref_kind in ["--branches", "--remotes", "--tags"] {
+        // git forgets the exclusions after each of these options
+        cmd.args(hidden_refs.iter().map(|p| format!("--exclude={p}")));
+        cmd.arg(ref_kind);
+    }
 
     // commits that are reachable from the stashes
     stashes.iter().for_each(|stash| {

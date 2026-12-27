@@ -65,6 +65,14 @@
                 "head"
               ],
               "default": "latest"
+            },
+            "hidden_refs": {
+              "type": "array",
+              "description": "Glob patterns of refs to hide, with the commits only they reach (e.g. \"origin/bugs/*\").",
+              "items": {
+                "type": "string"
+              },
+              "default": []
             }
           },
           "additionalProperties": false
