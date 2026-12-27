@@ -1,30 +1,28 @@
+use std::rc::Rc;
+
 use ansi_to_tui::IntoText as _;
 use ratatui::{
     crossterm::event::KeyEvent,
     layout::{Constraint, Layout, Rect},
     text::Line,
-    widgets::Clear,
     Frame,
 };
 
 use crate::{
-    color::ColorTheme,
-    config::{CoreConfig, UiConfig},
+    app::AppContext,
     event::{AppEvent, Sender, UserEvent, UserEventWithCount},
-    external::exec_user_command,
-    git::Commit,
-    protocol::ImageProtocol,
+    git::{Commit, CommitHash, Ref, Repository},
+    view::{
+        pane_height, ListRefreshViewContext, RefreshViewContext, UserCommandRefreshViewContext,
+    },
     widget::{
         commit_list::{CommitList, CommitListState},
         commit_user_command::{CommitUserCommand, CommitUserCommandState},
     },
 };
 
-#[derive(Debug)]
-pub enum UserCommandViewBeforeView {
-    List,
-    Detail,
-}
+type ExecCommandFn =
+    fn(&Commit, &[Ref], Option<&CommitHash>, usize, Rect, &AppContext) -> Result<String, String>;
 
 #[derive(Debug)]
 pub struct UserCommandView<'a> {
@@ -34,50 +32,31 @@ pub struct UserCommandView<'a> {
     user_command_number: usize,
     user_command_output_lines: Vec<Line<'a>>,
 
-    ui_config: &'a UiConfig,
-    color_theme: &'a ColorTheme,
-    image_protocol: ImageProtocol,
+    ctx: Rc<AppContext>,
     tx: Sender,
-    before_view: UserCommandViewBeforeView,
-    clear: bool,
 }
 
 impl<'a> UserCommandView<'a> {
     pub fn new(
         commit_list_state: CommitListState<'a>,
-        commit: Commit,
+        command_output: String,
         user_command_number: usize,
-        view_area: Rect,
-        core_config: &'a CoreConfig,
-        ui_config: &'a UiConfig,
-        color_theme: &'a ColorTheme,
-        image_protocol: ImageProtocol,
+        ctx: Rc<AppContext>,
         tx: Sender,
-        before_view: UserCommandViewBeforeView,
     ) -> UserCommandView<'a> {
-        let user_command_output_lines = build_user_command_output_lines(
-            &commit,
-            user_command_number,
-            view_area,
-            core_config,
-            ui_config,
-        )
-        .unwrap_or_else(|err| {
-            tx.send(AppEvent::NotifyError(err));
-            vec![]
-        });
+        let user_command_output_lines =
+            build_user_command_output_lines(command_output, ctx.clone()).unwrap_or_else(|err| {
+                tx.send(AppEvent::NotifyError(err));
+                vec![]
+            });
 
         UserCommandView {
             commit_list_state: Some(commit_list_state),
             commit_user_command_state: CommitUserCommandState::default(),
             user_command_number,
             user_command_output_lines,
-            ui_config,
-            color_theme,
-            image_protocol,
+            ctx,
             tx,
-            before_view,
-            clear: false,
         }
     }
 
@@ -122,54 +101,65 @@ impl<'a> UserCommandView<'a> {
             UserEvent::GoToBottom => {
                 self.commit_user_command_state.select_last();
             }
+            UserEvent::SelectDown => {
+                self.tx.send(AppEvent::SelectNewerCommit);
+            }
+            UserEvent::SelectUp => {
+                self.tx.send(AppEvent::SelectOlderCommit);
+            }
+            UserEvent::GoToParent => {
+                self.tx.send(AppEvent::SelectParentCommit);
+            }
             UserEvent::HelpToggle => {
                 self.tx.send(AppEvent::OpenHelp);
             }
-            UserEvent::UserCommandViewToggle(n) => {
+            UserEvent::UserCommand(n) => {
                 if n == self.user_command_number {
-                    self.close();
+                    self.tx.send(AppEvent::CloseUserCommand);
                 } else {
                     // switch to another user command
                     self.tx.send(AppEvent::OpenUserCommand(n));
                 }
             }
+            UserEvent::Confirm => {
+                self.tx.send(AppEvent::OpenDetail);
+            }
             UserEvent::Cancel | UserEvent::Close => {
-                self.close();
+                self.tx.send(AppEvent::CloseUserCommand);
+            }
+            UserEvent::MarkToggle => {
+                self.as_mut_list_state().toggle_mark();
+            }
+            UserEvent::Refresh => {
+                self.refresh();
             }
             _ => {}
         }
     }
 
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
-        // Prefer giving the command output ~2/3 of the available height while honoring the configured minimum.
-        let available_height = area.height;
-        let preferred_height = available_height.saturating_mul(2) / 3;
-        let target_height = preferred_height.max(self.ui_config.user_command.height);
-        let user_command_height = available_height.min(target_height).max(1);
-        let [list_area, user_command_area] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(user_command_height)])
-                .areas(area);
+        let [list_area, user_command_area] = self.split_areas(area);
 
-        let commit_list = CommitList::new(&self.ui_config.list, self.color_theme);
+        let commit_list = CommitList::new(self.ctx.clone());
         f.render_stateful_widget(commit_list, list_area, self.as_mut_list_state());
 
         let commit_user_command =
-            CommitUserCommand::new(&self.user_command_output_lines, self.color_theme);
+            CommitUserCommand::new(&self.user_command_output_lines, self.ctx.clone());
         f.render_stateful_widget(
             commit_user_command,
             user_command_area,
             &mut self.commit_user_command_state,
         );
+    }
 
-        if self.clear {
-            f.render_widget(Clear, user_command_area);
-            return;
-        }
+    pub fn update_layout(&mut self, area: Rect) {
+        let [list_area, _] = self.split_areas(area);
+        self.as_mut_list_state()
+            .update_height(list_area.height as usize);
+    }
 
-        // clear the image area if needed
-        for y in user_command_area.top()..user_command_area.bottom() {
-            self.image_protocol.clear_line(y);
-        }
+    pub fn prepare_graph_uploads(&mut self) {
+        self.as_mut_list_state().ensure_visible_graph_uploaded();
     }
 }
 
@@ -182,59 +172,116 @@ impl<'a> UserCommandView<'a> {
         self.commit_list_state.as_mut().unwrap()
     }
 
-    pub fn clear(&mut self) {
-        self.clear = true;
+    pub fn as_list_state(&self) -> &CommitListState<'a> {
+        self.commit_list_state.as_ref().unwrap()
     }
 
-    pub fn before_view_is_list(&self) -> bool {
-        matches!(self.before_view, UserCommandViewBeforeView::List)
+    pub fn drain_pending_graph_uploads(&mut self) -> Vec<String> {
+        self.as_mut_list_state().drain_pending_graph_uploads()
     }
 
-    fn close(&self) {
-        self.tx.send(AppEvent::ClearUserCommand); // hack: reset the rendering of the image area
-        self.tx.send(AppEvent::CloseUserCommand);
+    pub fn graph_image_ids_sorted(&self) -> Vec<u32> {
+        self.as_list_state().graph_image_ids_sorted()
+    }
+
+    pub fn image_clear_area(&self, area: Rect) -> Rect {
+        let [_, user_command_area] = self.split_areas(area);
+        user_command_area
+    }
+
+    fn split_areas(&self, area: Rect) -> [Rect; 2] {
+        let user_command_height = pane_height(area.height, self.ctx.ui_config.user_command.height);
+        Layout::vertical([Constraint::Min(0), Constraint::Length(user_command_height)]).areas(area)
+    }
+
+    pub fn select_older_commit(
+        &mut self,
+        repository: &Repository,
+        view_area: Rect,
+        exec_command: ExecCommandFn,
+    ) {
+        self.update_selected_commit(repository, view_area, exec_command, |state| {
+            state.select_prev()
+        });
+    }
+
+    pub fn select_newer_commit(
+        &mut self,
+        repository: &Repository,
+        view_area: Rect,
+        exec_command: ExecCommandFn,
+    ) {
+        self.update_selected_commit(repository, view_area, exec_command, |state| {
+            state.select_next()
+        });
+    }
+
+    pub fn select_parent_commit(
+        &mut self,
+        repository: &Repository,
+        view_area: Rect,
+        exec_command: ExecCommandFn,
+    ) {
+        self.update_selected_commit(repository, view_area, exec_command, |state| {
+            state.select_parent()
+        });
+    }
+
+    fn update_selected_commit<F>(
+        &mut self,
+        repository: &Repository,
+        view_area: Rect,
+        exec_command: ExecCommandFn,
+        update_commit_list_state: F,
+    ) where
+        F: FnOnce(&mut CommitListState<'a>),
+    {
+        let commit_list_state = self.as_mut_list_state();
+        update_commit_list_state(commit_list_state);
+
+        let selected = commit_list_state.selected_commit_hash().clone();
+        let marked_commit_hash = commit_list_state.marked_commit_hash().cloned();
+        let (commit, _) = repository.commit_detail(&selected);
+        let refs: Vec<Ref> = repository.refs(&selected).into_iter().cloned().collect();
+        self.user_command_output_lines = exec_command(
+            &commit,
+            &refs,
+            marked_commit_hash.as_ref(),
+            self.user_command_number,
+            view_area,
+            &self.ctx,
+        )
+        .and_then(|output| build_user_command_output_lines(output, self.ctx.clone()))
+        .unwrap_or_else(|err| {
+            self.tx.send(AppEvent::NotifyError(err));
+            vec![]
+        });
+
+        self.commit_user_command_state.select_first();
+    }
+
+    pub fn refresh(&self) {
+        let list_state = self.as_list_state();
+        let list_context = ListRefreshViewContext::from(list_state);
+        let user_command_context = UserCommandRefreshViewContext {
+            n: self.user_command_number,
+        };
+        let context = RefreshViewContext::UserCommand {
+            list_context,
+            user_command_context,
+        };
+        self.tx.send(AppEvent::Refresh(context));
     }
 }
 
 fn build_user_command_output_lines<'a>(
-    commit: &Commit,
-    user_command_number: usize,
-    view_area: Rect,
-    core_config: &'a CoreConfig,
-    ui_config: &'a UiConfig,
+    command_output: String,
+    ctx: Rc<AppContext>,
 ) -> Result<Vec<Line<'a>>, String> {
-    let command = core_config
-        .user_command
-        .commands
-        .get(&user_command_number.to_string())
-        .ok_or_else(|| {
-            format!(
-                "No user command configured for number {}",
-                user_command_number
-            )
-        })?
-        .commands
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    let target_hash = commit.commit_hash.as_str();
-    let parent_hash = commit
-        .parent_commit_hashes
-        .first()
-        .map(|c| c.as_str())
-        .unwrap_or_default();
-
-    let area_width = view_area.width - 4; // minus the left and right padding
-    let area_height = (view_area.height - 1).min(ui_config.user_command.height) - 1; // minus the top border
-
-    let tab_spaces = " ".repeat(core_config.user_command.tab_width as usize);
-    exec_user_command(&command, target_hash, parent_hash, area_width, area_height)
-        .and_then(|output| {
-            output
-                .replace('\t', &tab_spaces) // tab is not rendered correctly, so replace it
-                .into_text()
-                .map(|t| t.into_iter().collect())
-                .map_err(|e| e.to_string())
-        })
-        .map_err(|err| format!("Failed to execute command: {}", err))
+    let tab_spaces = " ".repeat(ctx.core_config.user_command.tab_width as usize);
+    command_output
+        .replace('\t', &tab_spaces) // tab is not rendered correctly, so replace it
+        .into_text()
+        .map(|t| t.into_iter().collect())
+        .map_err(|e| e.to_string())
 }

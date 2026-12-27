@@ -1,9 +1,12 @@
+use std::rc::Rc;
+
 use ratatui::{crossterm::event::KeyEvent, layout::Rect, Frame};
 
 use crate::{
-    color::ColorTheme,
-    config::UiConfig,
+    app::AppContext,
     event::{AppEvent, Sender, UserEvent, UserEventWithCount},
+    git::CommitHash,
+    view::{ListRefreshViewContext, RefreshViewContext},
     widget::commit_list::{CommitList, CommitListState, SearchState},
 };
 
@@ -11,22 +14,19 @@ use crate::{
 pub struct ListView<'a> {
     commit_list_state: Option<CommitListState<'a>>,
 
-    ui_config: &'a UiConfig,
-    color_theme: &'a ColorTheme,
+    ctx: Rc<AppContext>,
     tx: Sender,
 }
 
 impl<'a> ListView<'a> {
     pub fn new(
         commit_list_state: CommitListState<'a>,
-        ui_config: &'a UiConfig,
-        color_theme: &'a ColorTheme,
+        ctx: Rc<AppContext>,
         tx: Sender,
     ) -> ListView<'a> {
         ListView {
             commit_list_state: Some(commit_list_state),
-            ui_config,
-            color_theme,
+            ctx,
             tx,
         }
     }
@@ -44,20 +44,21 @@ impl<'a> ListView<'a> {
                     self.as_mut_list_state().cancel_search();
                     self.clear_search_query();
                 }
+                UserEvent::SearchTargetToggle => {
+                    self.as_mut_list_state().toggle_search_target();
+                    self.update_search_status();
+                }
                 UserEvent::IgnoreCaseToggle => {
                     self.as_mut_list_state().toggle_ignore_case();
-                    self.update_search_query();
+                    self.update_search_status();
                 }
                 UserEvent::FuzzyToggle => {
                     self.as_mut_list_state().toggle_fuzzy();
-                    self.update_search_query();
-                }
-                UserEvent::AuthorToggle => {
-                    self.as_mut_list_state().toggle_author_column();
+                    self.update_search_status();
                 }
                 _ => {
                     self.as_mut_list_state().handle_search_input(key);
-                    self.update_search_query();
+                    self.update_search_status();
                 }
             }
             return;
@@ -66,12 +67,12 @@ impl<'a> ListView<'a> {
                 UserEvent::Quit => {
                     self.tx.send(AppEvent::Quit);
                 }
-                UserEvent::NavigateDown => {
+                UserEvent::NavigateDown | UserEvent::SelectDown => {
                     for _ in 0..count {
                         self.as_mut_list_state().select_next();
                     }
                 }
-                UserEvent::NavigateUp => {
+                UserEvent::NavigateUp | UserEvent::SelectUp => {
                     for _ in 0..count {
                         self.as_mut_list_state().select_prev();
                     }
@@ -134,9 +135,21 @@ impl<'a> ListView<'a> {
                 }
                 UserEvent::Search => {
                     self.as_mut_list_state().start_search();
-                    self.update_search_query();
+                    self.update_search_status();
                 }
-                UserEvent::UserCommandViewToggle(n) => {
+                UserEvent::SearchTargetToggle => {
+                    self.as_mut_list_state().toggle_search_target();
+                    self.update_search_options_message();
+                }
+                UserEvent::IgnoreCaseToggle => {
+                    self.as_mut_list_state().toggle_ignore_case();
+                    self.update_search_options_message();
+                }
+                UserEvent::FuzzyToggle => {
+                    self.as_mut_list_state().toggle_fuzzy();
+                    self.update_search_options_message();
+                }
+                UserEvent::UserCommand(n) => {
                     self.tx.send(AppEvent::OpenUserCommand(n));
                 }
                 UserEvent::HelpToggle => {
@@ -149,11 +162,18 @@ impl<'a> ListView<'a> {
                 UserEvent::Confirm => {
                     self.tx.send(AppEvent::OpenDetail);
                 }
-                UserEvent::RefListToggle => {
+                UserEvent::RefList => {
                     self.tx.send(AppEvent::OpenRefs);
                 }
+                UserEvent::MarkToggle => {
+                    self.as_mut_list_state().toggle_mark();
+                }
                 UserEvent::AuthorToggle => {
-                    self.as_mut_list_state().toggle_author_column();
+                    let list_state = self.as_mut_list_state();
+                    list_state.set_author_column_visible(!list_state.author_column_visible());
+                }
+                UserEvent::Refresh => {
+                    self.refresh();
                 }
                 _ => {}
             }
@@ -176,8 +196,16 @@ impl<'a> ListView<'a> {
     }
 
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
-        let commit_list = CommitList::new(&self.ui_config.list, self.color_theme);
+        let commit_list = CommitList::new(self.ctx.clone());
         f.render_stateful_widget(commit_list, area, self.as_mut_list_state());
+    }
+
+    pub fn update_layout(&mut self, area: Rect) {
+        self.as_mut_list_state().update_height(area.height as usize);
+    }
+
+    pub fn prepare_graph_uploads(&mut self) {
+        self.as_mut_list_state().ensure_visible_graph_uploaded();
     }
 }
 
@@ -190,22 +218,41 @@ impl<'a> ListView<'a> {
         self.commit_list_state.as_mut().unwrap()
     }
 
-    fn as_list_state(&self) -> &CommitListState<'a> {
+    pub fn as_list_state(&self) -> &CommitListState<'a> {
         self.commit_list_state.as_ref().unwrap()
     }
 
-    fn update_search_query(&self) {
+    pub fn drain_pending_graph_uploads(&mut self) -> Vec<String> {
+        self.as_mut_list_state().drain_pending_graph_uploads()
+    }
+
+    pub fn graph_image_ids_sorted(&self) -> Vec<u32> {
+        self.as_list_state().graph_image_ids_sorted()
+    }
+
+    fn update_search_status(&self) {
         if let SearchState::Searching { .. } = self.as_list_state().search_state() {
             let list_state = self.as_list_state();
             if let Some(query) = list_state.search_query_string() {
-                let cursor_pos = list_state.search_query_cursor_position();
-                let transient_msg = list_state.transient_message_string();
-                self.tx.send(AppEvent::UpdateStatusInput(
-                    query,
-                    Some(cursor_pos),
-                    transient_msg,
-                ));
+                let cursor_byte_index = list_state.search_query_cursor_byte_index();
+                let options = list_state.search_options().status_string();
+                self.tx.send(AppEvent::UpdateStatusInput {
+                    message: query,
+                    cursor_byte_index,
+                    metadata: options,
+                });
             }
+        }
+    }
+
+    fn update_search_options_message(&self) {
+        if let SearchState::Applied { .. } = self.as_list_state().search_state() {
+            self.update_matched_message();
+        } else {
+            let options = self.as_list_state().search_options().status_string();
+            self.tx.send(AppEvent::UpdateStatusTransient(format!(
+                "Search: {options}"
+            )));
         }
     }
 
@@ -215,11 +262,12 @@ impl<'a> ListView<'a> {
 
     fn update_matched_message(&self) {
         if let Some((msg, matched)) = self.as_list_state().matched_query_string() {
-            if matched {
-                self.tx.send(AppEvent::NotifyInfo(msg));
-            } else {
-                self.tx.send(AppEvent::NotifyWarn(msg));
-            }
+            let options = self.as_list_state().search_options().status_string();
+            self.tx.send(AppEvent::UpdateSearchResult {
+                message: msg,
+                options,
+                matched,
+            });
         } else {
             self.tx.send(AppEvent::ClearStatusLine);
         }
@@ -227,7 +275,7 @@ impl<'a> ListView<'a> {
 
     fn copy_commit_short_hash(&self) {
         let selected = self.as_list_state().selected_commit_hash();
-        self.copy_to_clipboard("Commit SHA (short)".into(), selected.as_short_hash());
+        self.copy_to_clipboard("Commit SHA (short)".into(), selected.as_short_hash().into());
     }
 
     fn copy_commit_hash(&self) {
@@ -237,5 +285,39 @@ impl<'a> ListView<'a> {
 
     fn copy_to_clipboard(&self, name: String, value: String) {
         self.tx.send(AppEvent::CopyToClipboard { name, value });
+    }
+
+    pub fn refresh(&self) {
+        let list_state = self.as_list_state();
+        let list_context = ListRefreshViewContext::from(list_state);
+        let context = RefreshViewContext::List { list_context };
+        self.tx.send(AppEvent::Refresh(context));
+    }
+
+    pub fn reset_commit_list_with(&mut self, list_context: &ListRefreshViewContext) {
+        let ListRefreshViewContext {
+            commit_hash,
+            marked_commit_hash,
+            author_column_visible,
+            selected,
+            height,
+            follow_latest,
+            search_options,
+            search_context,
+        } = list_context;
+        let list_state = self.as_mut_list_state();
+        list_state.restore_marked_commit_hash(marked_commit_hash.clone());
+        list_state.set_author_column_visible(*author_column_visible);
+        list_state.restore_search_options(*search_options);
+        list_state.reset_height(*height);
+        if *follow_latest {
+            list_state.select_latest();
+        } else {
+            list_state.select_commit_hash(&CommitHash::from(commit_hash.as_str()));
+            list_state.restore_selected_row(*selected);
+        }
+        if let Some(search_context) = search_context {
+            list_state.restore_search(search_context);
+        }
     }
 }

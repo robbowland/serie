@@ -1,17 +1,21 @@
 use std::{
-    collections::HashMap,
     env,
     path::{Path, PathBuf},
 };
 
+use garde::Validate;
+use jiff::{fmt::strtime, ZonedDateTime};
+use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use smart_default::SmartDefault;
 use umbra::optional;
 
 use crate::{
     color::{ColorTheme, OptionalColorTheme},
+    graph::GraphImageWidthMode,
     keybind::KeyBind,
-    CommitOrderType, GraphWidthType, ImageProtocolType, Result,
+    search::SearchTarget,
+    CommitOrderType, GraphStyle, GraphWidthType, ImageProtocolType, InitialSelection, Result,
 };
 
 const XDG_CONFIG_HOME_ENV_NAME: &str = "XDG_CONFIG_HOME";
@@ -50,6 +54,9 @@ pub fn load() -> Result<(
             }
         }
     }?;
+
+    config.validate().map_err(|error| error.to_string())?;
+
     Ok((
         config.core,
         config.ui,
@@ -78,29 +85,43 @@ fn read_config_from_path(path: &Path) -> Result<Config> {
 }
 
 #[optional(derives = [Deserialize])]
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Validate)]
 struct Config {
+    #[garde(dive)]
     #[nested]
     core: CoreConfig,
+    #[garde(dive)]
     #[nested]
     ui: UiConfig,
+    #[garde(dive)]
     #[nested]
     graph: GraphConfig,
+    #[garde(skip)]
     #[nested]
     color: ColorTheme,
     // The user customed keybinds, please ref `assets/default-keybind.toml`
+    #[garde(skip)]
     keybind: Option<KeyBind>,
 }
 
 #[optional(derives = [Deserialize])]
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Validate)]
 pub struct CoreConfig {
+    #[garde(skip)]
     #[nested]
     pub option: CoreOptionConfig,
+    #[garde(skip)]
+    #[nested]
+    pub git: CoreGitConfig,
+    #[garde(skip)]
     #[nested]
     pub search: CoreSearchConfig,
+    #[garde(dive)]
     #[nested]
     pub user_command: CoreUserCommandConfig,
+    #[garde(dive)]
+    #[nested]
+    pub external: CoreExternalConfig,
 }
 
 #[optional(derives = [Deserialize])]
@@ -109,13 +130,25 @@ pub struct CoreOptionConfig {
     pub protocol: Option<ImageProtocolType>,
     pub order: Option<CommitOrderType>,
     pub graph_width: Option<GraphWidthType>,
+    pub graph_style: Option<GraphStyle>,
+    pub graph_antialias: Option<bool>,
+    pub initial_selection: Option<InitialSelection>,
     #[default(Vec::new())]
     pub hidden_refs: Vec<String>,
 }
 
 #[optional(derives = [Deserialize])]
 #[derive(Debug, Clone, PartialEq, Eq, SmartDefault)]
+pub struct CoreGitConfig {
+    #[default = false]
+    pub mailmap: bool,
+}
+
+#[optional(derives = [Deserialize])]
+#[derive(Debug, Clone, PartialEq, Eq, SmartDefault)]
 pub struct CoreSearchConfig {
+    #[default(SearchTarget::All)]
+    pub target: SearchTarget,
     #[default = false]
     pub ignore_case: bool,
     #[default = false]
@@ -123,10 +156,12 @@ pub struct CoreSearchConfig {
 }
 
 #[optional]
-#[derive(Debug, Clone, PartialEq, Eq, SmartDefault)]
+#[derive(Debug, Clone, PartialEq, Eq, SmartDefault, Validate)]
 pub struct CoreUserCommandConfig {
-    #[default(HashMap::from([("1".into(), UserCommand {
+    #[garde(dive)]
+    #[default(FxHashMap::from_iter([("1".into(), UserCommand {
         name: "git diff".into(),
+        r#type: UserCommandType::Inline,
         commands: vec![
             "git".into(),
             "--no-pager".into(),
@@ -135,8 +170,10 @@ pub struct CoreUserCommandConfig {
             "{{first_parent_hash}}".into(),
             "{{target_hash}}".into(),
         ],
+        refresh: false,
     })]))]
-    pub commands: HashMap<String, UserCommand>,
+    pub commands: FxHashMap<String, UserCommand>,
+    #[garde(range(min = 0))]
     #[default = 4]
     pub tab_width: u16,
 }
@@ -162,7 +199,7 @@ impl<'de> Deserialize<'de> for OptionalCoreUserCommandConfig {
             where
                 V: MapAccess<'de>,
             {
-                let mut commands = HashMap::new();
+                let mut commands = FxHashMap::default();
                 let mut tab_width = None;
 
                 while let Some(key) = map.next_key::<String>()? {
@@ -203,23 +240,58 @@ impl<'de> Deserialize<'de> for OptionalCoreUserCommandConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Validate)]
 pub struct UserCommand {
+    #[garde(length(min = 1))]
     pub name: String,
+    #[serde(default)]
+    #[garde(skip)]
+    pub r#type: UserCommandType,
+    #[garde(length(min = 1), inner(length(min = 1)))]
     pub commands: Vec<String>,
+    #[serde(default)]
+    #[garde(custom(validate_user_command_refresh(&self.r#type)))]
+    pub refresh: bool,
+}
+
+fn validate_user_command_refresh(
+    command_type: &UserCommandType,
+) -> impl FnOnce(&bool, &()) -> garde::Result + '_ {
+    move |refresh, _| {
+        if matches!(command_type, UserCommandType::Inline) && *refresh {
+            return Err(garde::Error::new(
+                "refresh cannot be true for inline command",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UserCommandType {
+    #[default]
+    Inline,
+    Silent,
+    Suspend,
 }
 
 #[optional(derives = [Deserialize])]
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Validate)]
 pub struct UiConfig {
+    #[garde(skip)]
     #[nested]
     pub common: UiCommonConfig,
+    #[garde(dive)]
     #[nested]
     pub list: UiListConfig,
+    #[garde(dive)]
     #[nested]
     pub detail: UiDetailConfig,
+    #[garde(dive)]
     #[nested]
     pub user_command: UiUserCommandConfig,
+    #[garde(dive)]
     #[nested]
     pub refs: UiRefsConfig,
 }
@@ -231,62 +303,137 @@ pub struct UiCommonConfig {
     pub cursor_type: CursorType,
 }
 
+// Config values are lowercase; PascalCase aliases are kept for backward compatibility.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CursorType {
+    #[serde(alias = "Native")]
     Native,
+    #[serde(alias = "Virtual")]
     Virtual(String),
 }
 
+// Config values are lowercase; PascalCase aliases are kept for backward compatibility.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Validate)]
+#[serde(rename_all = "lowercase")]
+pub enum ClipboardConfig {
+    #[default]
+    #[serde(alias = "Auto")]
+    Auto,
+    #[serde(alias = "Custom")]
+    Custom {
+        #[garde(length(min = 1), inner(length(min = 1)))]
+        commands: Vec<String>,
+    },
+}
+
 #[optional(derives = [Deserialize])]
-#[derive(Debug, Clone, PartialEq, Eq, SmartDefault)]
+#[derive(Debug, Clone, PartialEq, Eq, SmartDefault, Validate)]
+pub struct CoreExternalConfig {
+    #[garde(dive)]
+    #[default(ClipboardConfig::Auto)]
+    pub clipboard: ClipboardConfig,
+}
+
+#[optional(derives = [Deserialize])]
+#[derive(Debug, Clone, PartialEq, Eq, SmartDefault, Validate)]
 pub struct UiListConfig {
+    #[garde(range(min = 0))]
+    #[default = 0]
+    pub scrolloff: u16,
+    #[garde(length(min = 1))]
+    #[default(vec![
+        UserListColumnType::Hash,
+        UserListColumnType::Date,
+        UserListColumnType::Name,
+        UserListColumnType::Subject,
+    ])]
+    pub columns: Vec<UserListColumnType>,
+    #[garde(range(min = 1))]
     #[default = 20]
     pub subject_min_width: u16,
+    #[garde(length(min = 1), custom(validate_date_format))]
     #[default = "%Y-%m-%d"]
     pub date_format: String,
+    #[garde(range(min = 0))]
     #[default = 10]
     pub date_width: u16,
+    #[garde(skip)]
     #[default = true]
     pub date_local: bool,
+    #[garde(range(min = 0))]
     #[default = 20]
     pub name_width: u16,
 }
 
+impl UiListConfig {
+    pub fn shows_graph(&self) -> bool {
+        self.columns.contains(&UserListColumnType::Graph)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UserListColumnType {
+    Graph,
+    Marker,
+    Subject,
+    Name,
+    Hash,
+    Date,
+}
+
 #[optional(derives = [Deserialize])]
-#[derive(Debug, Clone, PartialEq, Eq, SmartDefault)]
+#[derive(Debug, Clone, PartialEq, Eq, SmartDefault, Validate)]
 pub struct UiDetailConfig {
+    #[garde(range(min = 1))]
     #[default = 20]
     pub height: u16,
+    #[garde(length(min = 1), custom(validate_date_format))]
     #[default = "%Y-%m-%d %H:%M:%S %z"]
     pub date_format: String,
+    #[garde(skip)]
     #[default = true]
     pub date_local: bool,
 }
 
+fn validate_date_format(format: &str, _: &()) -> garde::Result {
+    strtime::format(format, &ZonedDateTime::UNIX_EPOCH)
+        .map(|_| ())
+        .map_err(|error| garde::Error::new(format!("invalid date format: {error}")))
+}
+
 #[optional(derives = [Deserialize])]
-#[derive(Debug, Clone, PartialEq, Eq, SmartDefault)]
+#[derive(Debug, Clone, PartialEq, Eq, SmartDefault, Validate)]
 pub struct UiUserCommandConfig {
+    #[garde(range(min = 1))]
     #[default = 20]
     pub height: u16,
 }
 
 #[optional(derives = [Deserialize])]
-#[derive(Debug, Clone, PartialEq, Eq, SmartDefault)]
+#[derive(Debug, Clone, PartialEq, Eq, SmartDefault, Validate)]
 pub struct UiRefsConfig {
+    #[garde(range(min = 1))]
     #[default = 26]
     pub width: u16,
 }
 
 #[optional(derives = [Deserialize])]
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, SmartDefault, Validate)]
 pub struct GraphConfig {
+    #[garde(skip)]
+    #[default(GraphImageWidthMode::Compact)]
+    pub row_image_width: GraphImageWidthMode,
+    #[garde(dive)]
     #[nested]
     pub color: GraphColorConfig,
 }
 
 #[optional(derives = [Deserialize])]
-#[derive(Debug, Clone, PartialEq, Eq, SmartDefault)]
+#[derive(Debug, Clone, PartialEq, Eq, SmartDefault, Validate)]
 pub struct GraphColorConfig {
+    #[garde(length(min = 1), inner(pattern(r"^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")))]
     #[default(vec![
         "#E06C76".into(),
         "#98C379".into(),
@@ -296,8 +443,10 @@ pub struct GraphColorConfig {
         "#56B6C2".into(),
     ])]
     pub branches: Vec<String>,
+    #[garde(pattern(r"^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"))]
     #[default = "#00000000"]
     pub edge: String,
+    #[garde(pattern(r"^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"))]
     #[default = "#00000000"]
     pub background: String,
 }
@@ -309,23 +458,30 @@ mod tests {
     #[test]
     fn test_config_default() {
         let actual = Config::default();
+        actual.validate().unwrap();
         let expected = Config {
             core: CoreConfig {
                 option: CoreOptionConfig {
                     protocol: None,
                     order: None,
                     graph_width: None,
-                    hidden_refs: Vec::new(),
+                    graph_style: None,
+                    graph_antialias: None,
+                    initial_selection: None,
+                    hidden_refs: vec![],
                 },
+                git: CoreGitConfig { mailmap: false },
                 search: CoreSearchConfig {
+                    target: SearchTarget::All,
                     ignore_case: false,
                     fuzzy: false,
                 },
                 user_command: CoreUserCommandConfig {
-                    commands: HashMap::from([(
+                    commands: FxHashMap::from_iter([(
                         "1".into(),
                         UserCommand {
                             name: "git diff".into(),
+                            r#type: UserCommandType::Inline,
                             commands: vec![
                                 "git".into(),
                                 "--no-pager".into(),
@@ -334,9 +490,13 @@ mod tests {
                                 "{{first_parent_hash}}".into(),
                                 "{{target_hash}}".into(),
                             ],
+                            refresh: false,
                         },
                     )]),
                     tab_width: 4,
+                },
+                external: CoreExternalConfig {
+                    clipboard: ClipboardConfig::Auto,
                 },
             },
             ui: UiConfig {
@@ -344,6 +504,13 @@ mod tests {
                     cursor_type: CursorType::Native,
                 },
                 list: UiListConfig {
+                    scrolloff: 0,
+                    columns: vec![
+                        UserListColumnType::Hash,
+                        UserListColumnType::Date,
+                        UserListColumnType::Name,
+                        UserListColumnType::Subject,
+                    ],
                     subject_min_width: 20,
                     date_format: "%Y-%m-%d".into(),
                     date_width: 10,
@@ -359,6 +526,7 @@ mod tests {
                 refs: UiRefsConfig { width: 26 },
             },
             graph: GraphConfig {
+                row_image_width: GraphImageWidthMode::Compact,
                 color: GraphColorConfig {
                     branches: vec![
                         "#E06C76".into(),
@@ -382,20 +550,30 @@ mod tests {
     fn test_config_complete_toml() {
         let toml = r##"
             [core.option]
-            protocol = "kitty"
+            protocol = "kitty-unicode"
             order = "topo"
             graph_width = "single"
+            graph_style = "angular"
+            graph_antialias = true
+            initial_selection = "head"
+            hidden_refs = ["origin/bugs/*"]
+            [core.git]
+            mailmap = true
             [core.search]
+            target = "author"
             ignore_case = true
             fuzzy = true
             [core.user_command]
             commands_1 = { name = "git diff no color", commands = ["git", "diff", "{{first_parent_hash}}", "{{target_hash}}"] }
-            commands_2 = { name = "echo hello", commands = ["echo", "hello"] }
-            commands_10 = { name = "echo world", commands = ["echo", "world"] }
+            commands_2 = { name = "echo hello", type = "silent", commands = ["echo", "hello"], refresh = true }
+            commands_10 = { name = "echo world", type = "inline", commands = ["echo", "world"], refresh = false }
+            commands_3 = { name = "open vim", type = "suspend", commands = ["vim"] }
             tab_width = 2
             [ui.common]
-            cursor_type = { Virtual = "|" }
+            cursor_type = { virtual = "|" }
             [ui.list]
+            scrolloff = 3
+            columns = ["date", "subject", "hash", "graph"]
             subject_min_width = 40
             date_format = "%Y/%m/%d"
             date_width = 20
@@ -409,6 +587,8 @@ mod tests {
             height = 30
             [ui.refs]
             width = 40
+            [graph]
+            row_image_width = "fixed"
             [graph.color]
             branches = ["#ff0000", "#00ff00", "#0000ff"]
             edge = "#000000"
@@ -418,45 +598,68 @@ mod tests {
         let expected = Config {
             core: CoreConfig {
                 option: CoreOptionConfig {
-                    protocol: Some(ImageProtocolType::Kitty),
+                    protocol: Some(ImageProtocolType::KittyUnicode),
                     order: Some(CommitOrderType::Topo),
                     graph_width: Some(GraphWidthType::Single),
-                    hidden_refs: Vec::new(),
+                    graph_style: Some(GraphStyle::Angular),
+                    graph_antialias: Some(true),
+                    initial_selection: Some(InitialSelection::Head),
+                    hidden_refs: vec!["origin/bugs/*".into()],
                 },
+                git: CoreGitConfig { mailmap: true },
                 search: CoreSearchConfig {
+                    target: SearchTarget::Author,
                     ignore_case: true,
                     fuzzy: true,
                 },
                 user_command: CoreUserCommandConfig {
-                    commands: HashMap::from([
+                    commands: FxHashMap::from_iter([
                         (
                             "1".into(),
                             UserCommand {
                                 name: "git diff no color".into(),
+                                r#type: UserCommandType::Inline,
                                 commands: vec![
                                     "git".into(),
                                     "diff".into(),
                                     "{{first_parent_hash}}".into(),
                                     "{{target_hash}}".into(),
                                 ],
+                                refresh: false,
                             },
                         ),
                         (
                             "2".into(),
                             UserCommand {
                                 name: "echo hello".into(),
+                                r#type: UserCommandType::Silent,
                                 commands: vec!["echo".into(), "hello".into()],
+                                refresh: true,
+                            },
+                        ),
+                        (
+                            "3".into(),
+                            UserCommand {
+                                name: "open vim".into(),
+                                r#type: UserCommandType::Suspend,
+                                commands: vec!["vim".into()],
+                                refresh: false,
                             },
                         ),
                         (
                             "10".into(),
                             UserCommand {
                                 name: "echo world".into(),
+                                r#type: UserCommandType::Inline,
                                 commands: vec!["echo".into(), "world".into()],
+                                refresh: false,
                             },
                         ),
                     ]),
                     tab_width: 2,
+                },
+                external: CoreExternalConfig {
+                    clipboard: ClipboardConfig::Auto,
                 },
             },
             ui: UiConfig {
@@ -464,6 +667,13 @@ mod tests {
                     cursor_type: CursorType::Virtual("|".into()),
                 },
                 list: UiListConfig {
+                    scrolloff: 3,
+                    columns: vec![
+                        UserListColumnType::Date,
+                        UserListColumnType::Subject,
+                        UserListColumnType::Hash,
+                        UserListColumnType::Graph,
+                    ],
                     subject_min_width: 40,
                     date_format: "%Y/%m/%d".into(),
                     date_width: 20,
@@ -479,6 +689,7 @@ mod tests {
                 refs: UiRefsConfig { width: 40 },
             },
             graph: GraphConfig {
+                row_image_width: GraphImageWidthMode::Fixed,
                 color: GraphColorConfig {
                     branches: vec!["#ff0000".into(), "#00ff00".into(), "#0000ff".into()],
                     edge: "#000000".into(),
@@ -494,6 +705,8 @@ mod tests {
     #[test]
     fn test_config_partial_toml() {
         let toml = r#"
+            [ui.common]
+            cursor_type = "native"
             [ui.list]
             date_format = "%Y/%m/%d"
         "#;
@@ -504,17 +717,23 @@ mod tests {
                     protocol: None,
                     order: None,
                     graph_width: None,
-                    hidden_refs: Vec::new(),
+                    graph_style: None,
+                    graph_antialias: None,
+                    initial_selection: None,
+                    hidden_refs: vec![],
                 },
+                git: CoreGitConfig { mailmap: false },
                 search: CoreSearchConfig {
+                    target: SearchTarget::All,
                     ignore_case: false,
                     fuzzy: false,
                 },
                 user_command: CoreUserCommandConfig {
-                    commands: HashMap::from([(
+                    commands: FxHashMap::from_iter([(
                         "1".into(),
                         UserCommand {
                             name: "git diff".into(),
+                            r#type: UserCommandType::Inline,
                             commands: vec![
                                 "git".into(),
                                 "--no-pager".into(),
@@ -523,9 +742,13 @@ mod tests {
                                 "{{first_parent_hash}}".into(),
                                 "{{target_hash}}".into(),
                             ],
+                            refresh: false,
                         },
                     )]),
                     tab_width: 4,
+                },
+                external: CoreExternalConfig {
+                    clipboard: ClipboardConfig::Auto,
                 },
             },
             ui: UiConfig {
@@ -533,6 +756,13 @@ mod tests {
                     cursor_type: CursorType::Native,
                 },
                 list: UiListConfig {
+                    scrolloff: 0,
+                    columns: vec![
+                        UserListColumnType::Hash,
+                        UserListColumnType::Date,
+                        UserListColumnType::Name,
+                        UserListColumnType::Subject,
+                    ],
                     subject_min_width: 20,
                     date_format: "%Y/%m/%d".into(),
                     date_width: 10,
@@ -548,6 +778,7 @@ mod tests {
                 refs: UiRefsConfig { width: 26 },
             },
             graph: GraphConfig {
+                row_image_width: GraphImageWidthMode::Compact,
                 color: GraphColorConfig {
                     branches: vec![
                         "#E06C76".into(),
@@ -568,18 +799,66 @@ mod tests {
     }
 
     #[test]
-    fn test_config_hidden_refs() {
+    fn test_config_date_formats_accept_jiff_specifiers() {
+        for format in ["%Q", "%Y-%m-%d %H:%M:%S %:z", "%%", "date"] {
+            let mut config = Config::default();
+            config.ui.list.date_format = format.into();
+            config.ui.detail.date_format = format.into();
+
+            config.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_config_invalid_date_formats_report_both_keys() {
+        for format in ["", "%J", "%"] {
+            let mut config = Config::default();
+            config.ui.list.date_format = format.into();
+            config.ui.detail.date_format = format.into();
+
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains("ui.list.date_format:"), "{error}");
+            assert!(error.contains("ui.detail.date_format:"), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_config_clipboard_auto() {
         let toml = r#"
-            [core.option]
-            hidden_refs = ["origin/bugs/*", "refs/pull/*"]
+            [core.external]
+            clipboard = "auto"
         "#;
-        let actual: Config = toml::from_str::<OptionalConfig>(toml).unwrap().into();
+        let config: Config = toml::from_str::<OptionalConfig>(toml).unwrap().into();
+        assert_eq!(config.core.external.clipboard, ClipboardConfig::Auto);
+    }
+
+    #[test]
+    fn test_config_clipboard_custom_single_command() {
+        let toml = r#"
+            [core.external]
+            clipboard = { custom = { commands = ["wl-copy"] } }
+        "#;
+        let config: Config = toml::from_str::<OptionalConfig>(toml).unwrap().into();
         assert_eq!(
-            actual.core.option.hidden_refs,
-            vec![
-                String::from("origin/bugs/*"),
-                String::from("refs/pull/*")
-            ]
+            config.core.external.clipboard,
+            ClipboardConfig::Custom {
+                commands: vec!["wl-copy".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn test_config_clipboard_custom_command_with_args() {
+        let toml = r#"
+            [core.external]
+            clipboard = { Custom = { commands = ["xclip", "-selection", "clipboard"] } }
+        "#;
+        let config: Config = toml::from_str::<OptionalConfig>(toml).unwrap().into();
+        assert_eq!(
+            config.core.external.clipboard,
+            ClipboardConfig::Custom {
+                commands: vec!["xclip".into(), "-selection".into(), "clipboard".into()]
+            }
         );
     }
 }

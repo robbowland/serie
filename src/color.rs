@@ -1,4 +1,4 @@
-use ratatui::style::Color as RatatuiColor;
+use ratatui::style::{Color as RatatuiColor, Modifier, Style};
 use serde::Deserialize;
 use smart_default::SmartDefault;
 use umbra::optional;
@@ -17,9 +17,9 @@ pub struct ColorTheme {
     pub list_selected_fg: RatatuiColor,
     #[default(RatatuiColor::DarkGray)]
     pub list_selected_bg: RatatuiColor,
-    #[default(false)]
+    #[default = false]
     pub list_selected_bold: bool,
-    #[default(false)]
+    #[default = false]
     pub list_selected_italic: bool,
     #[default(RatatuiColor::Yellow)]
     pub list_ref_paren_fg: RatatuiColor,
@@ -46,8 +46,16 @@ pub struct ColorTheme {
     #[default(RatatuiColor::Yellow)]
     pub list_match_bg: RatatuiColor,
 
+    #[default(RatatuiColor::Reset)]
+    pub detail_label_fg: RatatuiColor,
+    #[default(RatatuiColor::Reset)]
+    pub detail_name_fg: RatatuiColor,
+    #[default(RatatuiColor::Reset)]
+    pub detail_date_fg: RatatuiColor,
     #[default(RatatuiColor::Blue)]
     pub detail_email_fg: RatatuiColor,
+    #[default(RatatuiColor::Reset)]
+    pub detail_hash_fg: RatatuiColor,
     #[default(RatatuiColor::Green)]
     pub detail_ref_branch_fg: RatatuiColor,
     #[default(RatatuiColor::Red)]
@@ -67,9 +75,9 @@ pub struct ColorTheme {
     pub ref_selected_fg: RatatuiColor,
     #[default(RatatuiColor::DarkGray)]
     pub ref_selected_bg: RatatuiColor,
-    #[default(false)]
+    #[default = false]
     pub ref_selected_bold: bool,
-    #[default(false)]
+    #[default = false]
     pub ref_selected_italic: bool,
 
     #[default(RatatuiColor::Green)]
@@ -94,6 +102,39 @@ pub struct ColorTheme {
 
     #[default(RatatuiColor::DarkGray)]
     pub divider_fg: RatatuiColor,
+}
+
+impl ColorTheme {
+    pub fn list_selected_style(&self) -> Style {
+        selected_style(
+            self.list_selected_fg,
+            self.list_selected_bg,
+            self.list_selected_bold,
+            self.list_selected_italic,
+        )
+    }
+
+    pub fn ref_selected_style(&self) -> Style {
+        selected_style(
+            self.ref_selected_fg,
+            self.ref_selected_bg,
+            self.ref_selected_bold,
+            self.ref_selected_italic,
+        )
+    }
+}
+
+/// A color set to `reset` leaves the row's own color in place.
+fn selected_style(fg: RatatuiColor, bg: RatatuiColor, bold: bool, italic: bool) -> Style {
+    let mut modifier = Modifier::empty();
+    modifier.set(Modifier::BOLD, bold);
+    modifier.set(Modifier::ITALIC, italic);
+    Style {
+        fg: (fg != RatatuiColor::Reset).then_some(fg),
+        bg: (bg != RatatuiColor::Reset).then_some(bg),
+        ..Style::default()
+    }
+    .add_modifier(modifier)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

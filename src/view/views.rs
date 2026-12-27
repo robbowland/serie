@@ -1,21 +1,26 @@
+use std::rc::Rc;
+
 use ratatui::{crossterm::event::KeyEvent, layout::Rect, Frame};
 
 use crate::{
-    color::ColorTheme,
-    config::{CoreConfig, UiConfig},
+    app::AppContext,
     event::{Sender, UserEventWithCount},
-    git::{Commit, FileChange, Ref},
-    keybind::KeyBind,
-    protocol::ImageProtocol,
+    git::{Commit, CommitHash, FileChange, Ref},
+    search::SearchOptions,
     view::{
-        detail::DetailView,
-        help::HelpView,
-        list::ListView,
-        refs::RefsView,
-        user_command::{UserCommandView, UserCommandViewBeforeView},
+        detail::DetailView, help::HelpView, list::ListView, refs::RefsView,
+        user_command::UserCommandView,
     },
-    widget::commit_list::CommitListState,
+    widget::commit_list::{CommitListState, SearchRefreshContext},
 };
+
+/// Height of the pane opened below the commit list: two thirds of the view, or the configured height
+/// when that is more, always leaving the list one row.
+pub fn pane_height(view_height: u16, configured_height: u16) -> u16 {
+    (view_height * 2 / 3)
+        .max(configured_height)
+        .min(view_height.saturating_sub(1))
+}
 
 #[derive(Debug, Default)]
 pub enum View<'a> {
@@ -51,18 +56,65 @@ impl<'a> View<'a> {
         }
     }
 
+    pub fn update_layout(&mut self, area: Rect) {
+        match self {
+            View::Default => {}
+            View::List(view) => view.update_layout(area),
+            View::Detail(view) => view.update_layout(area),
+            View::UserCommand(view) => view.update_layout(area),
+            View::Refs(view) => view.update_layout(area),
+            View::Help(_) => {}
+        }
+    }
+
+    pub fn prepare_graph_uploads(&mut self) {
+        match self {
+            View::Default => {}
+            View::List(view) => view.prepare_graph_uploads(),
+            View::Detail(view) => view.prepare_graph_uploads(),
+            View::UserCommand(view) => view.prepare_graph_uploads(),
+            View::Refs(view) => view.prepare_graph_uploads(),
+            View::Help(_) => {}
+        }
+    }
+
+    pub fn drain_pending_graph_uploads(&mut self) -> Vec<String> {
+        match self {
+            View::Default => Vec::new(),
+            View::List(view) => view.drain_pending_graph_uploads(),
+            View::Detail(view) => view.drain_pending_graph_uploads(),
+            View::UserCommand(view) => view.drain_pending_graph_uploads(),
+            View::Refs(view) => view.drain_pending_graph_uploads(),
+            View::Help(_) => Vec::new(),
+        }
+    }
+
+    pub fn graph_image_ids_sorted(&self) -> Vec<u32> {
+        match self {
+            View::Default => Vec::new(),
+            View::List(view) => view.graph_image_ids_sorted(),
+            View::Detail(view) => view.graph_image_ids_sorted(),
+            View::UserCommand(view) => view.graph_image_ids_sorted(),
+            View::Refs(view) => view.graph_image_ids_sorted(),
+            View::Help(view) => view.graph_image_ids_sorted(),
+        }
+    }
+
+    pub fn image_clear_area(&self, area: Rect) -> Option<Rect> {
+        match self {
+            View::Default | View::List(_) | View::Refs(_) => None,
+            View::Detail(view) => Some(view.image_clear_area(area)),
+            View::UserCommand(view) => Some(view.image_clear_area(area)),
+            View::Help(_) => Some(area),
+        }
+    }
+
     pub fn of_list(
         commit_list_state: CommitListState<'a>,
-        ui_config: &'a UiConfig,
-        color_theme: &'a ColorTheme,
+        ctx: Rc<AppContext>,
         tx: Sender,
     ) -> Self {
-        View::List(Box::new(ListView::new(
-            commit_list_state,
-            ui_config,
-            color_theme,
-            tx,
-        )))
+        View::List(Box::new(ListView::new(commit_list_state, ctx, tx)))
     }
 
     pub fn of_detail(
@@ -70,9 +122,7 @@ impl<'a> View<'a> {
         commit: Commit,
         changes: Vec<FileChange>,
         refs: Vec<Ref>,
-        ui_config: &'a UiConfig,
-        color_theme: &'a ColorTheme,
-        image_protocol: ImageProtocol,
+        ctx: Rc<AppContext>,
         tx: Sender,
     ) -> Self {
         View::Detail(Box::new(DetailView::new(
@@ -80,94 +130,137 @@ impl<'a> View<'a> {
             commit,
             changes,
             refs,
-            ui_config,
-            color_theme,
-            image_protocol,
+            ctx,
             tx,
         )))
     }
 
-    pub fn of_user_command_from_list(
+    pub fn of_user_command(
         commit_list_state: CommitListState<'a>,
-        commit: Commit,
+        command_output: String,
         user_command_number: usize,
-        view_area: Rect,
-        core_config: &'a CoreConfig,
-        ui_config: &'a UiConfig,
-        color_theme: &'a ColorTheme,
-        image_protocol: ImageProtocol,
+        ctx: Rc<AppContext>,
         tx: Sender,
     ) -> Self {
         View::UserCommand(Box::new(UserCommandView::new(
             commit_list_state,
-            commit,
+            command_output,
             user_command_number,
-            view_area,
-            core_config,
-            ui_config,
-            color_theme,
-            image_protocol,
+            ctx,
             tx,
-            UserCommandViewBeforeView::List,
-        )))
-    }
-
-    pub fn of_user_command_from_detail(
-        commit_list_state: CommitListState<'a>,
-        commit: Commit,
-        user_command_number: usize,
-        view_area: Rect,
-        core_config: &'a CoreConfig,
-        ui_config: &'a UiConfig,
-        color_theme: &'a ColorTheme,
-        image_protocol: ImageProtocol,
-        tx: Sender,
-    ) -> Self {
-        View::UserCommand(Box::new(UserCommandView::new(
-            commit_list_state,
-            commit,
-            user_command_number,
-            view_area,
-            core_config,
-            ui_config,
-            color_theme,
-            image_protocol,
-            tx,
-            UserCommandViewBeforeView::Detail,
         )))
     }
 
     pub fn of_refs(
         commit_list_state: CommitListState<'a>,
-        refs: Vec<Ref>,
-        ui_config: &'a UiConfig,
-        color_theme: &'a ColorTheme,
+        refs: &[&Ref],
+        ctx: Rc<AppContext>,
         tx: Sender,
     ) -> Self {
-        View::Refs(Box::new(RefsView::new(
-            commit_list_state,
-            refs,
-            ui_config,
-            color_theme,
-            tx,
-        )))
+        View::Refs(Box::new(RefsView::new(commit_list_state, refs, ctx, tx)))
     }
 
-    pub fn of_help(
-        before: View<'a>,
-        color_theme: &'a ColorTheme,
-        image_protocol: ImageProtocol,
-        tx: Sender,
-        keybind: &'a KeyBind,
-        core_config: &'a CoreConfig,
-    ) -> Self {
-        View::Help(Box::new(HelpView::new(
-            before,
-            color_theme,
-            image_protocol,
-            tx,
-            keybind,
-            core_config,
-        )))
+    pub fn of_help(before: View<'a>, ctx: Rc<AppContext>, tx: Sender) -> Self {
+        View::Help(Box::new(HelpView::new(before, ctx, tx)))
+    }
+
+    pub fn refresh(&mut self) {
+        match self {
+            View::Default => {}
+            View::List(view) => view.refresh(),
+            View::Detail(view) => view.refresh(),
+            View::UserCommand(view) => view.refresh(),
+            View::Refs(view) => view.refresh(),
+            View::Help(_) => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum RefreshViewContext {
+    List {
+        list_context: ListRefreshViewContext,
+    },
+    Detail {
+        list_context: ListRefreshViewContext,
+    },
+    UserCommand {
+        list_context: ListRefreshViewContext,
+        user_command_context: UserCommandRefreshViewContext,
+    },
+    Refs {
+        list_context: ListRefreshViewContext,
+        refs_context: RefsRefreshViewContext,
+    },
+}
+
+impl RefreshViewContext {
+    pub fn list_context(&self) -> &ListRefreshViewContext {
+        match self {
+            RefreshViewContext::List { list_context }
+            | RefreshViewContext::Detail { list_context }
+            | RefreshViewContext::UserCommand { list_context, .. }
+            | RefreshViewContext::Refs { list_context, .. } => list_context,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ListRefreshViewContext {
+    pub commit_hash: String,
+    pub marked_commit_hash: Option<CommitHash>,
+    pub author_column_visible: bool,
+    pub selected: usize,
+    pub height: usize,
+    pub follow_latest: bool,
+    pub search_options: SearchOptions,
+    pub search_context: Option<SearchRefreshContext>,
+}
+
+impl From<&CommitListState<'_>> for ListRefreshViewContext {
+    fn from(list_state: &CommitListState) -> Self {
+        let commit_hash = list_state.selected_commit_hash().as_str().into();
+        let (selected, _, height) = list_state.current_list_status();
+        // With the latest commit selected, a refresh moves the selection on to any newer commit it finds.
+        let follow_latest = list_state.is_latest_selected();
+        let search_options = list_state.search_options();
+        let search_context = list_state.search_refresh_context();
+        ListRefreshViewContext {
+            commit_hash,
+            marked_commit_hash: list_state.marked_commit_hash().cloned(),
+            author_column_visible: list_state.author_column_visible(),
+            selected,
+            height,
+            follow_latest,
+            search_options,
+            search_context,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UserCommandRefreshViewContext {
+    pub n: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct RefsRefreshViewContext {
+    pub selected: Vec<String>,
+    pub opened: Vec<Vec<String>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::two_thirds_of_a_tall_view(60, 20, 40)]
+    #[case::configured_height_in_a_short_view(24, 20, 20)]
+    #[case::one_row_left_for_the_list(10, 20, 9)]
+    #[case::empty_view(0, 20, 0)]
+    fn test_pane_height(#[case] view: u16, #[case] configured: u16, #[case] expected: u16) {
+        assert_eq!(pane_height(view, configured), expected);
     }
 }

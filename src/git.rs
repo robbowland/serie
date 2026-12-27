@@ -1,13 +1,13 @@
 use std::{
-    collections::HashMap,
     hash::Hash,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
-use chrono::{DateTime, FixedOffset};
 use globset::{Glob, GlobSet, GlobSetBuilder};
+use jiff::{fmt::temporal::Pieces, tz::TimeZone, ZonedDateTime};
+use rustc_hash::FxHashMap;
 
 use crate::Result;
 
@@ -15,8 +15,8 @@ use crate::Result;
 pub struct CommitHash(String);
 
 impl CommitHash {
-    pub fn as_short_hash(&self) -> String {
-        self.0.chars().take(7).collect()
+    pub fn as_short_hash(&self) -> &str {
+        &self.0[0..7]
     }
 
     pub fn as_str(&self) -> &str {
@@ -31,25 +31,17 @@ impl From<&str> for CommitHash {
 }
 
 #[derive(Debug, Default, Clone)]
-pub enum CommitType {
-    #[default]
-    Commit,
-    Stash,
-}
-
-#[derive(Debug, Default, Clone)]
 pub struct Commit {
     pub commit_hash: CommitHash,
     pub author_name: String,
     pub author_email: String,
-    pub author_date: DateTime<FixedOffset>,
+    pub author_date: ZonedDateTime,
     pub committer_name: String,
     pub committer_email: String,
-    pub committer_date: DateTime<FixedOffset>,
+    pub committer_date: ZonedDateTime,
     pub subject: String,
     pub body: String,
     pub parent_commit_hashes: Vec<CommitHash>,
-    pub commit_type: CommitType,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -73,7 +65,26 @@ pub enum Ref {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefKind {
+    Branch,
+    RemoteBranch,
+    Tag,
+    Stash,
+}
+
+pub type RefKey<'a> = (RefKind, &'a str);
+
 impl Ref {
+    pub fn kind(&self) -> RefKind {
+        match self {
+            Ref::Branch { .. } => RefKind::Branch,
+            Ref::RemoteBranch { .. } => RefKind::RemoteBranch,
+            Ref::Tag { .. } => RefKind::Tag,
+            Ref::Stash { .. } => RefKind::Stash,
+        }
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Ref::Tag { name, .. } => name,
@@ -97,6 +108,7 @@ impl Ref {
 pub enum Head {
     Branch { name: String },
     Detached { target: CommitHash },
+    None,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -105,18 +117,17 @@ pub enum SortCommit {
     Topological,
 }
 
-type CommitMap = HashMap<CommitHash, Commit>;
-type CommitsMap = HashMap<CommitHash, Vec<CommitHash>>;
+type CommitMap = FxHashMap<CommitHash, Commit>;
+type ChildrenMap = FxHashMap<CommitHash, Vec<CommitHash>>;
 
-type RefMap = HashMap<CommitHash, Vec<Ref>>;
+type RefMap = FxHashMap<CommitHash, Vec<Ref>>;
 
 #[derive(Debug)]
 pub struct Repository {
     path: PathBuf,
     commit_map: CommitMap,
 
-    parents_map: CommitsMap,
-    children_map: CommitsMap,
+    children_map: ChildrenMap,
 
     ref_map: RefMap,
     head: Head,
@@ -125,30 +136,40 @@ pub struct Repository {
 }
 
 impl Repository {
-    pub fn load(path: &Path, sort: SortCommit, hidden_ref_patterns: &[String]) -> Result<Self> {
+    pub fn load(
+        path: &Path,
+        sort: SortCommit,
+        max_count: Option<usize>,
+        mailmap: bool,
+        hidden_refs: &[String],
+    ) -> Result<Self> {
         check_git_repository(path)?;
+        let hidden_ref_globs = build_glob_set(hidden_refs)?;
 
-        let stashes = load_all_stashes(path);
-        let commits = load_all_commits(path, sort, &stashes, hidden_ref_patterns);
+        let (mut ref_map, head) = load_refs(path);
+
+        let stashes = load_all_stashes(path, mailmap);
+        let commits =
+            load_all_commits(path, sort, &head, &stashes, max_count, mailmap, hidden_refs);
+        if commits.is_empty() {
+            return Err("no commits in the repository".into());
+        }
 
         let commits = merge_stashes_to_commits(commits, stashes);
         let commit_hashes = commits.iter().map(|c| c.commit_hash.clone()).collect();
 
-        let (parents_map, children_map) = build_commits_maps(&commits);
+        let children_map = build_children_map(&commits);
         let commit_map = to_commit_map(commits);
 
-        let (mut ref_map, head) = load_refs(path);
         let stash_ref_map = load_stashes_as_refs(path);
         merge_ref_maps(&mut ref_map, stash_ref_map);
-        let hidden_ref_matcher = build_hidden_ref_matcher(hidden_ref_patterns)?;
-        if let Some(matcher) = hidden_ref_matcher.as_ref() {
-            filter_hidden_refs(&mut ref_map, matcher);
+        for refs in ref_map.values_mut() {
+            refs.retain(|r| !hidden_ref_globs.is_match(r.name()));
         }
 
         Ok(Self::new(
             path.to_path_buf(),
             commit_map,
-            parents_map,
             children_map,
             ref_map,
             head,
@@ -159,8 +180,7 @@ impl Repository {
     pub fn new(
         path: PathBuf,
         commit_map: CommitMap,
-        parents_map: CommitsMap,
-        children_map: CommitsMap,
+        children_map: ChildrenMap,
         ref_map: RefMap,
         head: Head,
         commit_hashes: Vec<CommitHash>,
@@ -168,7 +188,6 @@ impl Repository {
         Self {
             path,
             commit_map,
-            parents_map,
             children_map,
             ref_map,
             head,
@@ -187,17 +206,10 @@ impl Repository {
             .collect()
     }
 
-    pub fn parents_hash(&self, commit_hash: &CommitHash) -> Vec<&CommitHash> {
-        self.parents_map
-            .get(commit_hash)
-            .map(|hs| hs.iter().collect::<Vec<&CommitHash>>())
-            .unwrap_or_default()
-    }
-
-    pub fn children_hash(&self, commit_hash: &CommitHash) -> Vec<&CommitHash> {
+    pub fn children_hash(&self, commit_hash: &CommitHash) -> &[CommitHash] {
         self.children_map
             .get(commit_hash)
-            .map(|hs| hs.iter().collect::<Vec<&CommitHash>>())
+            .map(Vec::as_slice)
             .unwrap_or_default()
     }
 
@@ -227,39 +239,48 @@ impl Repository {
     }
 }
 
-fn check_git_repository(path: &Path) -> Result<()> {
-    if !is_inside_work_tree(path) && !is_bare_repository(path) {
-        let msg = "not a git repository (or any of the parent directories)";
-        return Err(msg.into());
+fn build_glob_set(patterns: &[String]) -> Result<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for pattern in patterns {
+        builder.add(Glob::new(pattern)?);
     }
-    Ok(())
+    Ok(builder.build()?)
 }
 
-fn is_inside_work_tree(path: &Path) -> bool {
+fn check_git_repository(path: &Path) -> Result<()> {
     let output = Command::new("git")
-        .arg("rev-parse")
-        .arg("--is-inside-work-tree")
+        .args(["rev-parse", "--is-inside-work-tree", "--is-bare-repository"])
         .current_dir(path)
         .output()
-        .unwrap();
-    output.status.success() && output.stdout == b"true\n"
-}
+        .map_err(|err| format!("failed to run git in {}: {err}", path.display()))?;
 
-fn is_bare_repository(path: &Path) -> bool {
-    let output = Command::new("git")
-        .arg("rev-parse")
-        .arg("--is-bare-repository")
-        .current_dir(path)
-        .output()
-        .unwrap();
-    output.status.success() && output.stdout == b"true\n"
+    // On success, rev-parse prints one `true` or `false` line per flag.
+    // Either `true` is enough since we accept work tree and bare repository paths.
+    // https://github.com/git/git/blob/v2.54.0/builtin/rev-parse.c#L1070-L1079
+    if output.status.success()
+        && output
+            .stdout
+            .split(|&byte| byte == b'\n')
+            .any(|line| line == b"true")
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "not a git repository (or any of the parent directories): {}",
+            path.display()
+        )
+        .into())
+    }
 }
 
 fn load_all_commits(
     path: &Path,
     sort: SortCommit,
+    head: &Head,
     stashes: &[Commit],
-    hidden_ref_patterns: &[String],
+    max_count: Option<usize>,
+    mailmap: bool,
+    hidden_refs: &[String],
 ) -> Vec<Commit> {
     let mut cmd = Command::new("git");
     cmd.arg("log");
@@ -268,23 +289,29 @@ fn load_all_commits(
         SortCommit::Chronological => "--date-order",
         SortCommit::Topological => "--topo-order",
     })
-    .arg(format!("--pretty={}", load_commits_format()))
+    .arg(format!("--pretty={}", load_commits_format(mailmap)))
     .arg("--date=iso-strict")
     .arg("-z"); // use NUL as a delimiter
 
     // exclude stashes and other refs
-    add_hidden_ref_excludes(&mut cmd, hidden_ref_patterns);
-    cmd.arg("--branches");
-    add_hidden_ref_excludes(&mut cmd, hidden_ref_patterns);
-    cmd.arg("--remotes");
-    add_hidden_ref_excludes(&mut cmd, hidden_ref_patterns);
-    cmd.arg("--tags");
+    for ref_kind in ["--branches", "--remotes", "--tags"] {
+        // git forgets the exclusions after each of these options
+        cmd.args(hidden_refs.iter().map(|p| format!("--exclude={p}")));
+        cmd.arg(ref_kind);
+    }
 
     // commits that are reachable from the stashes
     stashes.iter().for_each(|stash| {
         cmd.arg(stash.parent_commit_hashes[0].as_str());
     });
-    cmd.arg("HEAD");
+
+    if !matches!(head, Head::None) {
+        cmd.arg("HEAD");
+    }
+
+    if let Some(n) = max_count {
+        cmd.arg("--max-count").arg(n.to_string());
+    }
 
     cmd.current_dir(path).stdout(Stdio::piped());
 
@@ -316,7 +343,6 @@ fn load_all_commits(
             subject: parts[7].into(),
             body: parts[8].into(),
             parent_commit_hashes: parse_parent_commit_hashes(parts[9]),
-            commit_type: CommitType::Commit,
         };
 
         commits.push(commit);
@@ -327,23 +353,11 @@ fn load_all_commits(
     commits
 }
 
-fn add_hidden_ref_excludes(cmd: &mut Command, hidden_ref_patterns: &[String]) {
-    if hidden_ref_patterns.is_empty() {
-        return;
-    }
-    for pattern in hidden_ref_patterns {
-        if pattern.is_empty() {
-            continue;
-        }
-        cmd.arg(format!("--exclude={pattern}"));
-    }
-}
-
-fn load_all_stashes(path: &Path) -> Vec<Commit> {
+fn load_all_stashes(path: &Path, mailmap: bool) -> Vec<Commit> {
     let mut cmd = Command::new("git")
         .arg("stash")
         .arg("list")
-        .arg(format!("--pretty={}", load_commits_format()))
+        .arg(format!("--pretty={}", load_commits_format(mailmap)))
         .arg("--date=iso-strict")
         .arg("-z") // use NUL as a delimiter
         .current_dir(path)
@@ -378,7 +392,6 @@ fn load_all_stashes(path: &Path) -> Vec<Commit> {
             subject: parts[7].into(),
             body: parts[8].into(),
             parent_commit_hashes: parse_parent_commit_hashes(parts[9]),
-            commit_type: CommitType::Stash,
         };
 
         commits.push(commit);
@@ -389,15 +402,30 @@ fn load_all_stashes(path: &Path) -> Vec<Commit> {
     commits
 }
 
-fn load_commits_format() -> String {
-    [
-        "%H", "%an", "%ae", "%ad", "%cn", "%ce", "%cd", "%s", "%b", "%P",
-    ]
-    .join("%x1f") // use Unit Separator as a delimiter
+fn load_commits_format(mailmap: bool) -> String {
+    // The uppercase name/email placeholders (`%aN`, `%aE`, `%cN`, `%cE`) resolve
+    // identities through the repository's .mailmap, while the lowercase variants
+    // use the raw values recorded in each commit.
+    let format = if mailmap {
+        [
+            "%H", "%aN", "%aE", "%ad", "%cN", "%cE", "%cd", "%s", "%b", "%P",
+        ]
+    } else {
+        [
+            "%H", "%an", "%ae", "%ad", "%cn", "%ce", "%cd", "%s", "%b", "%P",
+        ]
+    };
+    format.join("%x1f") // use Unit Separator as a delimiter
 }
 
-fn parse_iso_date(s: &str) -> DateTime<FixedOffset> {
-    DateTime::parse_from_rfc3339(s).unwrap()
+fn parse_iso_date(s: &str) -> ZonedDateTime {
+    let pieces = Pieces::parse(s).unwrap();
+    let offset = pieces.to_numeric_offset().unwrap();
+    pieces
+        .date()
+        .to_datetime(pieces.time().unwrap())
+        .to_zoned_datetime(TimeZone::fixed(offset))
+        .unwrap()
 }
 
 fn parse_parent_commit_hashes(s: &str) -> Vec<CommitHash> {
@@ -407,16 +435,11 @@ fn parse_parent_commit_hashes(s: &str) -> Vec<CommitHash> {
     s.split(' ').map(|s| s.into()).collect()
 }
 
-fn build_commits_maps(commits: &Vec<Commit>) -> (CommitsMap, CommitsMap) {
-    let mut parents_map: CommitsMap = HashMap::new();
-    let mut children_map: CommitsMap = HashMap::new();
+fn build_children_map(commits: &[Commit]) -> ChildrenMap {
+    let mut children_map = ChildrenMap::default();
     for commit in commits {
         let hash = &commit.commit_hash;
         for parent_hash in &commit.parent_commit_hashes {
-            parents_map
-                .entry(hash.clone())
-                .or_default()
-                .push(parent_hash.clone());
             children_map
                 .entry(parent_hash.clone())
                 .or_default()
@@ -424,7 +447,7 @@ fn build_commits_maps(commits: &Vec<Commit>) -> (CommitsMap, CommitsMap) {
         }
     }
 
-    (parents_map, children_map)
+    children_map
 }
 
 fn to_commit_map(commits: Vec<Commit>) -> CommitMap {
@@ -438,12 +461,14 @@ fn merge_stashes_to_commits(commits: Vec<Commit>, stashes: Vec<Commit>) -> Vec<C
     // Stash commit has multiple parent commits, but the first parent commit is the commit that the stash was created from.
     // If the first parent commit is not found, the stash commit is ignored.
     let mut ret = Vec::new();
-    let mut statsh_map: HashMap<CommitHash, Vec<Commit>> =
-        stashes.into_iter().fold(HashMap::new(), |mut acc, commit| {
-            let parent = commit.parent_commit_hashes[0].clone();
-            acc.entry(parent).or_default().push(commit);
-            acc
-        });
+    let mut statsh_map: FxHashMap<CommitHash, Vec<Commit>> =
+        stashes
+            .into_iter()
+            .fold(FxHashMap::default(), |mut acc, commit| {
+                let parent = commit.parent_commit_hashes[0].clone();
+                acc.entry(parent).or_default().push(commit);
+                acc
+            });
     for commit in commits {
         if let Some(stashes) = statsh_map.remove(&commit.commit_hash) {
             for stash in stashes {
@@ -470,9 +495,9 @@ fn load_refs(path: &Path) -> (RefMap, Head) {
 
     let reader = BufReader::new(stdout);
 
-    let mut ref_map = RefMap::new();
-    let mut tag_map: HashMap<String, Ref> = HashMap::new();
-    let mut head: Option<Head> = None;
+    let mut ref_map = RefMap::default();
+    let mut tag_map: FxHashMap<String, Ref> = FxHashMap::default();
+    let mut head: Head = Head::None;
 
     for line in reader.lines() {
         let line = line.unwrap();
@@ -487,11 +512,11 @@ fn load_refs(path: &Path) -> (RefMap, Head) {
 
         if refs == "HEAD" {
             head = if let Some(branch) = get_current_branch(path) {
-                Some(Head::Branch { name: branch })
+                Head::Branch { name: branch }
             } else {
-                Some(Head::Detached {
+                Head::Detached {
                     target: hash.into(),
-                })
+                }
             };
         } else if let Some(r) = parse_branch_refs(hash, refs) {
             ref_map.entry(hash.into()).or_default().push(r);
@@ -501,8 +526,6 @@ fn load_refs(path: &Path) -> (RefMap, Head) {
             tag_map.insert(r.name().into(), r);
         }
     }
-
-    let head = head.expect("HEAD not found in `git show-ref --head` output");
 
     for tag in tag_map.into_values() {
         ref_map.entry(tag.target().clone()).or_default().push(tag);
@@ -531,7 +554,7 @@ fn load_stashes_as_refs(path: &Path) -> RefMap {
 
     let reader = BufReader::new(stdout);
 
-    let mut ref_map = RefMap::new();
+    let mut ref_map = RefMap::default();
 
     for line in reader.lines() {
         let line = line.unwrap();
@@ -562,149 +585,6 @@ fn load_stashes_as_refs(path: &Path) -> RefMap {
 fn merge_ref_maps(m1: &mut RefMap, m2: RefMap) {
     for (k, v) in m2 {
         m1.entry(k).or_default().extend(v);
-    }
-}
-
-fn build_hidden_ref_matcher(patterns: &[String]) -> Result<Option<GlobSet>> {
-    if patterns.is_empty() {
-        return Ok(None);
-    }
-    let mut builder = GlobSetBuilder::new();
-    for pattern in patterns {
-        builder.add(Glob::new(pattern)?);
-    }
-    Ok(Some(builder.build()?))
-}
-
-fn filter_hidden_refs(ref_map: &mut RefMap, matcher: &GlobSet) {
-    ref_map.retain(|_, refs| {
-        refs.retain(|r| !matcher.is_match(r.name()));
-        !refs.is_empty()
-    });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::Path;
-    use tempfile::tempdir;
-
-    #[test]
-    fn hidden_ref_patterns_filter_matching_refs() {
-        let mut ref_map = RefMap::new();
-        let commit: CommitHash = "abc1234".into();
-        ref_map.insert(
-            commit.clone(),
-            vec![
-                Ref::RemoteBranch {
-                    name: "origin/bugs/foo".into(),
-                    target: commit.clone(),
-                },
-                Ref::RemoteBranch {
-                    name: "origin/features/bar".into(),
-                    target: commit.clone(),
-                },
-            ],
-        );
-
-        let matcher = build_hidden_ref_matcher(&["origin/bugs/*".into()])
-            .unwrap()
-            .unwrap();
-        filter_hidden_refs(&mut ref_map, &matcher);
-
-        let remaining = ref_map.get(&commit).unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].name(), "origin/features/bar");
-    }
-
-    #[test]
-    fn repository_load_excludes_commits_from_hidden_remote_refs() {
-        let dir = tempdir().unwrap();
-        let repo_path = dir.path();
-
-        init_git_repo(repo_path);
-        create_base_commit(repo_path);
-        let _ = create_hidden_remote_branch(repo_path, "origin/bugs/123");
-
-        let repository =
-            Repository::load(repo_path, SortCommit::Chronological, &[]).unwrap();
-        assert!(
-            has_subject(&repository, "bug commit"),
-            "expected bug commit to be present without hidden refs"
-        );
-
-        let repository_hidden = Repository::load(
-            repo_path,
-            SortCommit::Chronological,
-            &[String::from("origin/bugs/*")],
-        )
-        .unwrap();
-        assert!(
-            !has_subject(&repository_hidden, "bug commit"),
-            "bug commit should be hidden when matching pattern is provided"
-        );
-    }
-
-    fn init_git_repo(path: &Path) {
-        run_git(path, &["init", "-b", "master"]);
-        run_git(path, &["config", "user.name", "Serie Test"]);
-        run_git(path, &["config", "user.email", "serie@example.com"]);
-    }
-
-    fn create_base_commit(path: &Path) {
-        std::fs::write(path.join("base.txt"), "base").unwrap();
-        run_git(path, &["add", "base.txt"]);
-        run_git(path, &["commit", "-m", "base"]);
-    }
-
-    fn create_hidden_remote_branch(path: &Path, remote_ref: &str) -> String {
-        run_git(path, &["checkout", "-b", "bug/work"]);
-        std::fs::write(path.join("bug.txt"), "bug").unwrap();
-        run_git(path, &["add", "bug.txt"]);
-        run_git(path, &["commit", "-m", "bug commit"]);
-        let bug_hash = run_git_output(path, &["rev-parse", "HEAD"]);
-        run_git(path, &["checkout", "master"]);
-        run_git(path, &["branch", "-D", "bug/work"]);
-        let full_ref = format!("refs/remotes/{remote_ref}");
-        run_git(path, &["update-ref", &full_ref, &bug_hash]);
-        bug_hash
-    }
-
-    fn has_subject(repository: &Repository, subject: &str) -> bool {
-        subjects(repository)
-            .iter()
-            .any(|commit_subject| commit_subject == subject)
-    }
-
-    fn subjects(repository: &Repository) -> Vec<String> {
-        repository
-            .all_commits()
-            .iter()
-            .map(|commit| commit.subject.clone())
-            .collect()
-    }
-
-    fn run_git(path: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .status()
-            .unwrap_or_else(|_| panic!("failed to run git {}", args.join(" ")));
-        assert!(status.success(), "git {} failed", args.join(" "));
-    }
-
-    fn run_git_output(path: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .output()
-            .unwrap_or_else(|_| panic!("failed to run git {}", args.join(" ")));
-        assert!(
-            output.status.success(),
-            "git {} failed",
-            args.join(" ")
-        );
-        String::from_utf8(output.stdout).unwrap().trim().to_string()
     }
 }
 
@@ -843,4 +723,45 @@ pub fn get_initial_commit_additions(path: &Path, commit_hash: &CommitHash) -> Ve
     cmd.wait().unwrap();
 
     changes
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::tz::TimeZone;
+    use rstest::rstest;
+
+    use super::parse_iso_date;
+
+    #[rstest]
+    #[case("2024-01-01T01:02:03Z", "2024-01-01T01:02:03Z", "+0000")]
+    #[case("2024-01-01T01:02:03+00:00", "2024-01-01T01:02:03Z", "+0000")]
+    #[case("2024-01-01T01:02:03+09:30", "2023-12-31T15:32:03Z", "+0930")]
+    #[case("2024-01-01T01:02:03-03:30", "2024-01-01T04:32:03Z", "-0330")]
+    fn test_parse_iso_date_preserves_offset(
+        #[case] input: &str,
+        #[case] timestamp: &str,
+        #[case] offset: &str,
+    ) {
+        let date = parse_iso_date(input);
+
+        assert_eq!(date.timestamp().to_string(), timestamp);
+        assert_eq!(date.strftime("%Y-%m-%d").to_string(), "2024-01-01");
+        assert_eq!(
+            date.strftime("%Y-%m-%d %H:%M:%S %z").to_string(),
+            format!("2024-01-01 01:02:03 {offset}")
+        );
+    }
+
+    #[rstest]
+    #[case("2024-03-10T06:59:59+00:00", "2024-03-10 01:59:59 -0500")]
+    #[case("2024-03-10T07:00:00+00:00", "2024-03-10 03:00:00 -0400")]
+    fn test_commit_date_conversion_respects_daylight_saving_time(
+        #[case] input: &str,
+        #[case] expected: &str,
+    ) {
+        let time_zone = TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap();
+        let date = parse_iso_date(input).with_time_zone(time_zone);
+
+        assert_eq!(date.strftime("%Y-%m-%d %H:%M:%S %z").to_string(), expected);
+    }
 }

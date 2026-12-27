@@ -1,16 +1,16 @@
+use std::rc::Rc;
+
 use ratatui::{
     crossterm::event::KeyEvent,
     layout::{Constraint, Layout, Rect},
-    widgets::Clear,
     Frame,
 };
 
 use crate::{
-    color::ColorTheme,
-    config::UiConfig,
+    app::AppContext,
     event::{AppEvent, Sender, UserEvent, UserEventWithCount},
-    git::{Commit, FileChange, Ref},
-    protocol::ImageProtocol,
+    git::{Commit, FileChange, Ref, Repository},
+    view::{pane_height, ListRefreshViewContext, RefreshViewContext},
     widget::{
         commit_detail::{CommitDetail, CommitDetailState},
         commit_list::{CommitList, CommitListState},
@@ -26,11 +26,8 @@ pub struct DetailView<'a> {
     changes: Vec<FileChange>,
     refs: Vec<Ref>,
 
-    ui_config: &'a UiConfig,
-    color_theme: &'a ColorTheme,
-    image_protocol: ImageProtocol,
+    ctx: Rc<AppContext>,
     tx: Sender,
-    clear: bool,
 }
 
 impl<'a> DetailView<'a> {
@@ -39,9 +36,7 @@ impl<'a> DetailView<'a> {
         commit: Commit,
         changes: Vec<FileChange>,
         refs: Vec<Ref>,
-        ui_config: &'a UiConfig,
-        color_theme: &'a ColorTheme,
-        image_protocol: ImageProtocol,
+        ctx: Rc<AppContext>,
         tx: Sender,
     ) -> DetailView<'a> {
         DetailView {
@@ -50,11 +45,8 @@ impl<'a> DetailView<'a> {
             commit,
             changes,
             refs,
-            ui_config,
-            color_theme,
-            image_protocol,
+            ctx,
             tx,
-            clear: false,
         }
     }
 
@@ -99,56 +91,59 @@ impl<'a> DetailView<'a> {
             UserEvent::GoToBottom => {
                 self.commit_detail_state.select_last();
             }
+            UserEvent::SelectDown => {
+                self.tx.send(AppEvent::SelectNewerCommit);
+            }
+            UserEvent::SelectUp => {
+                self.tx.send(AppEvent::SelectOlderCommit);
+            }
+            UserEvent::GoToParent => {
+                self.tx.send(AppEvent::SelectParentCommit);
+            }
             UserEvent::ShortCopy => {
                 self.copy_commit_short_hash();
             }
             UserEvent::FullCopy => {
                 self.copy_commit_hash();
             }
-            UserEvent::UserCommandViewToggle(n) => {
+            UserEvent::UserCommand(n) => {
                 self.tx.send(AppEvent::OpenUserCommand(n));
             }
             UserEvent::HelpToggle => {
                 self.tx.send(AppEvent::OpenHelp);
             }
-            UserEvent::Cancel | UserEvent::Close => {
-                self.tx.send(AppEvent::ClearDetail); // hack: reset the rendering of the image area
+            UserEvent::Confirm | UserEvent::Cancel | UserEvent::Close => {
                 self.tx.send(AppEvent::CloseDetail);
+            }
+            UserEvent::MarkToggle => {
+                self.as_mut_list_state().toggle_mark();
+            }
+            UserEvent::Refresh => {
+                self.refresh();
             }
             _ => {}
         }
     }
 
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
-        // Prefer giving the diff view ~2/3 of the available height while honoring the configured minimum.
-        let available_height = area.height;
-        let preferred_height = available_height.saturating_mul(2) / 3;
-        let target_height = preferred_height.max(self.ui_config.detail.height);
-        let detail_height = available_height.min(target_height).max(1);
-        let [list_area, detail_area] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(detail_height)]).areas(area);
+        let [list_area, detail_area] = self.split_areas(area);
 
-        let commit_list = CommitList::new(&self.ui_config.list, self.color_theme);
+        let commit_list = CommitList::new(self.ctx.clone());
         f.render_stateful_widget(commit_list, list_area, self.as_mut_list_state());
 
-        if self.clear {
-            f.render_widget(Clear, detail_area);
-            return;
-        }
-
-        let commit_detail = CommitDetail::new(
-            &self.commit,
-            &self.changes,
-            &self.refs,
-            &self.ui_config.detail,
-            self.color_theme,
-        );
+        let commit_detail =
+            CommitDetail::new(&self.commit, &self.changes, &self.refs, self.ctx.clone());
         f.render_stateful_widget(commit_detail, detail_area, &mut self.commit_detail_state);
+    }
 
-        // clear the image area if needed
-        for y in detail_area.top()..detail_area.bottom() {
-            self.image_protocol.clear_line(y);
-        }
+    pub fn update_layout(&mut self, area: Rect) {
+        let [list_area, _] = self.split_areas(area);
+        self.as_mut_list_state()
+            .update_height(list_area.height as usize);
+    }
+
+    pub fn prepare_graph_uploads(&mut self) {
+        self.as_mut_list_state().ensure_visible_graph_uploaded();
     }
 }
 
@@ -161,13 +156,59 @@ impl<'a> DetailView<'a> {
         self.commit_list_state.as_mut().unwrap()
     }
 
-    pub fn clear(&mut self) {
-        self.clear = true;
+    pub fn as_list_state(&self) -> &CommitListState<'a> {
+        self.commit_list_state.as_ref().unwrap()
+    }
+
+    pub fn drain_pending_graph_uploads(&mut self) -> Vec<String> {
+        self.as_mut_list_state().drain_pending_graph_uploads()
+    }
+
+    pub fn graph_image_ids_sorted(&self) -> Vec<u32> {
+        self.as_list_state().graph_image_ids_sorted()
+    }
+
+    pub fn image_clear_area(&self, area: Rect) -> Rect {
+        let [_, detail_area] = self.split_areas(area);
+        detail_area
+    }
+
+    fn split_areas(&self, area: Rect) -> [Rect; 2] {
+        let detail_height = pane_height(area.height, self.ctx.ui_config.detail.height);
+        Layout::vertical([Constraint::Min(0), Constraint::Length(detail_height)]).areas(area)
+    }
+
+    pub fn select_older_commit(&mut self, repository: &Repository) {
+        self.update_selected_commit(repository, |state| state.select_prev());
+    }
+
+    pub fn select_newer_commit(&mut self, repository: &Repository) {
+        self.update_selected_commit(repository, |state| state.select_next());
+    }
+
+    pub fn select_parent_commit(&mut self, repository: &Repository) {
+        self.update_selected_commit(repository, |state| state.select_parent());
+    }
+
+    fn update_selected_commit<F>(&mut self, repository: &Repository, update_commit_list_state: F)
+    where
+        F: FnOnce(&mut CommitListState<'a>),
+    {
+        let commit_list_state = self.as_mut_list_state();
+        update_commit_list_state(commit_list_state);
+        let selected = commit_list_state.selected_commit_hash().clone();
+        let (commit, changes) = repository.commit_detail(&selected);
+        let refs = repository.refs(&selected).into_iter().cloned().collect();
+        self.commit = commit;
+        self.changes = changes;
+        self.refs = refs;
+
+        self.commit_detail_state.select_first();
     }
 
     fn copy_commit_short_hash(&self) {
         let selected = &self.commit.commit_hash;
-        self.copy_to_clipboard("Commit SHA (short)".into(), selected.as_short_hash());
+        self.copy_to_clipboard("Commit SHA (short)".into(), selected.as_short_hash().into());
     }
 
     fn copy_commit_hash(&self) {
@@ -177,5 +218,12 @@ impl<'a> DetailView<'a> {
 
     fn copy_to_clipboard(&self, name: String, value: String) {
         self.tx.send(AppEvent::CopyToClipboard { name, value });
+    }
+
+    pub fn refresh(&self) {
+        let list_state = self.as_list_state();
+        let list_context = ListRefreshViewContext::from(list_state);
+        let context = RefreshViewContext::Detail { list_context };
+        self.tx.send(AppEvent::Refresh(context));
     }
 }

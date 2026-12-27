@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use ratatui::{
     crossterm::event::KeyEvent,
     layout::{Constraint, Layout, Rect},
@@ -5,10 +7,10 @@ use ratatui::{
 };
 
 use crate::{
-    color::ColorTheme,
-    config::UiConfig,
+    app::AppContext,
     event::{AppEvent, Sender, UserEvent, UserEventWithCount},
     git::Ref,
+    view::{ListRefreshViewContext, RefreshViewContext, RefsRefreshViewContext},
     widget::{
         commit_list::{CommitList, CommitListState},
         ref_list::{RefList, RefListState},
@@ -20,27 +22,21 @@ pub struct RefsView<'a> {
     commit_list_state: Option<CommitListState<'a>>,
     ref_list_state: RefListState,
 
-    refs: Vec<Ref>,
-
-    ui_config: &'a UiConfig,
-    color_theme: &'a ColorTheme,
+    ctx: Rc<AppContext>,
     tx: Sender,
 }
 
 impl<'a> RefsView<'a> {
     pub fn new(
         commit_list_state: CommitListState<'a>,
-        refs: Vec<Ref>,
-        ui_config: &'a UiConfig,
-        color_theme: &'a ColorTheme,
+        refs: &[&Ref],
+        ctx: Rc<AppContext>,
         tx: Sender,
     ) -> RefsView<'a> {
         RefsView {
             commit_list_state: Some(commit_list_state),
-            ref_list_state: RefListState::new(),
-            refs,
-            ui_config,
-            color_theme,
+            ref_list_state: RefListState::new(refs),
+            ctx,
             tx,
         }
     }
@@ -53,16 +49,16 @@ impl<'a> RefsView<'a> {
             UserEvent::Quit => {
                 self.tx.send(AppEvent::Quit);
             }
-            UserEvent::Cancel | UserEvent::Close | UserEvent::RefListToggle => {
+            UserEvent::Cancel | UserEvent::Close | UserEvent::RefList => {
                 self.tx.send(AppEvent::CloseRefs);
             }
-            UserEvent::NavigateDown => {
+            UserEvent::NavigateDown | UserEvent::SelectDown => {
                 for _ in 0..count {
                     self.ref_list_state.select_next();
                 }
                 self.update_commit_list_selected();
             }
-            UserEvent::NavigateUp => {
+            UserEvent::NavigateUp | UserEvent::SelectUp => {
                 for _ in 0..count {
                     self.ref_list_state.select_prev();
                 }
@@ -90,21 +86,31 @@ impl<'a> RefsView<'a> {
             UserEvent::HelpToggle => {
                 self.tx.send(AppEvent::OpenHelp);
             }
+            UserEvent::Refresh => {
+                self.refresh();
+            }
             _ => {}
         }
     }
 
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
-        let refs_width = self.ui_config.refs.width.min(area.width);
+        let [list_area, refs_area] = self.split_areas(area);
 
-        let [list_area, refs_area] =
-            Layout::horizontal([Constraint::Min(0), Constraint::Length(refs_width)]).areas(area);
-
-        let commit_list = CommitList::new(&self.ui_config.list, self.color_theme);
+        let commit_list = CommitList::new(self.ctx.clone());
         f.render_stateful_widget(commit_list, list_area, self.as_mut_list_state());
 
-        let ref_list = RefList::new(&self.refs, self.color_theme);
+        let ref_list = RefList::new(self.ctx.clone());
         f.render_stateful_widget(ref_list, refs_area, &mut self.ref_list_state);
+    }
+
+    pub fn update_layout(&mut self, area: Rect) {
+        let [list_area, _] = self.split_areas(area);
+        self.as_mut_list_state()
+            .update_height(list_area.height as usize);
+    }
+
+    pub fn prepare_graph_uploads(&mut self) {
+        self.as_mut_list_state().ensure_visible_graph_uploaded();
     }
 }
 
@@ -117,9 +123,26 @@ impl<'a> RefsView<'a> {
         self.commit_list_state.as_mut().unwrap()
     }
 
+    fn as_list_state(&self) -> &CommitListState<'a> {
+        self.commit_list_state.as_ref().unwrap()
+    }
+
+    pub fn drain_pending_graph_uploads(&mut self) -> Vec<String> {
+        self.as_mut_list_state().drain_pending_graph_uploads()
+    }
+
+    pub fn graph_image_ids_sorted(&self) -> Vec<u32> {
+        self.as_list_state().graph_image_ids_sorted()
+    }
+
+    fn split_areas(&self, area: Rect) -> [Rect; 2] {
+        let refs_width = area.width.min(self.ctx.ui_config.refs.width);
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(refs_width)]).areas(area)
+    }
+
     fn update_commit_list_selected(&mut self) {
-        if let Some(selected) = self.ref_list_state.selected_ref_name() {
-            self.as_mut_list_state().select_ref(&selected)
+        if let Some(key) = self.ref_list_state.selected_ref_key() {
+            self.commit_list_state.as_mut().unwrap().select_ref(key);
         }
     }
 
@@ -133,5 +156,29 @@ impl<'a> RefsView<'a> {
 
     fn copy_to_clipboard(&self, name: String, value: String) {
         self.tx.send(AppEvent::CopyToClipboard { name, value });
+    }
+
+    pub fn refresh(&self) {
+        let list_state = self.as_list_state();
+        let list_context = ListRefreshViewContext::from(list_state);
+        let (tree_selected, tree_opened) = self.ref_list_state.current_tree_status();
+        let refs_context = RefsRefreshViewContext {
+            selected: tree_selected,
+            opened: tree_opened,
+        };
+        let context = RefreshViewContext::Refs {
+            list_context,
+            refs_context,
+        };
+        self.tx.send(AppEvent::Refresh(context));
+    }
+
+    pub fn reset_refs_with(&mut self, refs_context: RefsRefreshViewContext) {
+        self.ref_list_state
+            .reset_tree_status(refs_context.selected, refs_context.opened);
+
+        let (selected_row, _, _) = self.as_list_state().current_list_status();
+        self.update_commit_list_selected();
+        self.as_mut_list_state().restore_selected_row(selected_row);
     }
 }

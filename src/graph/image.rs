@@ -1,29 +1,54 @@
+mod antialias;
+
 use std::{
+    borrow::Cow,
     fmt::{self, Debug, Formatter},
+    hash::{Hash, Hasher},
     io::Cursor,
+    process,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
-use image::imageops;
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     color::GraphColorSet,
     git::CommitHash,
-    graph::{Edge, EdgeType, Graph},
-    protocol::ImageProtocol,
+    graph::{
+        geometry::{bounding_box_u32, Point},
+        Edge, EdgeType, Graph,
+    },
+    protocol::{ImageProtocol, PreparedImage},
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphStyle {
+    Rounded,
+    Angular,
+    Curved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GraphImageWidthMode {
+    Compact,
+    Fixed,
+}
 
 #[derive(Debug)]
 pub struct GraphImageManager<'a> {
-    encoded_image_map: FxHashMap<CommitHash, String>,
+    prepared_image_map: FxHashMap<CommitHash, PreparedImage>,
+    image_ids: FxHashSet<u32>,
+    pending_uploads: Vec<String>,
 
     graph: &'a Graph<'a>,
     cell_width_type: CellWidthType,
+    graph_style: GraphStyle,
+    image_width_mode: GraphImageWidthMode,
     image_params: ImageParams,
     drawing_pixels: DrawingPixels,
     image_protocol: ImageProtocol,
-    reverse_vertical: bool,
+    session_nonce: u32,
 }
 
 impl<'a> GraphImageManager<'a> {
@@ -31,72 +56,74 @@ impl<'a> GraphImageManager<'a> {
         graph: &'a Graph,
         graph_color_set: &GraphColorSet,
         cell_width_type: CellWidthType,
+        graph_style: GraphStyle,
+        antialias: bool,
+        image_width_mode: GraphImageWidthMode,
         image_protocol: ImageProtocol,
-        preload: bool,
-        reverse_vertical: bool,
     ) -> Self {
-        let image_params = ImageParams::new(graph_color_set, cell_width_type);
+        let image_params = ImageParams::new(graph_color_set, cell_width_type, antialias);
         let drawing_pixels = DrawingPixels::new(&image_params);
 
-        let mut m = GraphImageManager {
-            encoded_image_map: FxHashMap::default(),
-            image_params,
-            drawing_pixels,
+        GraphImageManager {
+            prepared_image_map: FxHashMap::default(),
+            image_ids: FxHashSet::default(),
+            pending_uploads: Vec::default(),
             graph,
             cell_width_type,
+            graph_style,
+            image_width_mode,
+            image_params,
+            drawing_pixels,
             image_protocol,
-            reverse_vertical,
-        };
-        if preload {
-            m.load_all_encoded_image();
+            session_nonce: create_session_nonce(),
         }
-        m
     }
 
-    pub fn encoded_image(&self, commit_hash: &CommitHash) -> &str {
-        self.encoded_image_map.get(commit_hash).unwrap()
+    pub fn prepared_image(&self, commit_hash: &CommitHash) -> &PreparedImage {
+        self.prepared_image_map.get(commit_hash).unwrap()
     }
 
-    pub fn load_all_encoded_image(&mut self) {
-        let graph_image = build_graph_image(
-            self.graph,
-            &self.image_params,
-            &self.drawing_pixels,
-            self.reverse_vertical,
-        );
-        self.encoded_image_map = self
-            .graph
-            .commits
-            .iter()
-            .enumerate()
-            .map(|(i, commit)| {
-                let edges = &self.graph.edges[i];
-                let image =
-                    graph_image.images[edges].encode(self.cell_width_type, self.image_protocol);
-                (commit.commit_hash.clone(), image)
-            })
-            .collect()
+    pub fn graph(&self) -> &'a Graph<'a> {
+        self.graph
     }
 
-    pub fn load_encoded_image(&mut self, commit_hash: &CommitHash) {
-        if self.encoded_image_map.contains_key(commit_hash) {
+    pub fn graph_cell_width(&self) -> u16 {
+        let cell_count = (self.graph.max_pos_x + 1) as u16;
+        match self.cell_width_type {
+            CellWidthType::Double => cell_count * 2,
+            CellWidthType::Single => cell_count,
+        }
+    }
+
+    pub fn image_ids(&self) -> &FxHashSet<u32> {
+        &self.image_ids
+    }
+
+    pub fn drain_pending_uploads(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_uploads)
+    }
+
+    pub fn ensure_uploaded(&mut self, commit_hash: &CommitHash) {
+        if self.prepared_image_map.contains_key(commit_hash) {
             return;
         }
+        let image_id = graph_image_id(self.session_nonce, commit_hash);
         let graph_row_image = build_single_graph_row_image(
             self.graph,
             &self.image_params,
-            &self.drawing_pixels,
+            &mut self.drawing_pixels,
+            self.graph_style,
+            self.image_width_mode,
             commit_hash,
-            self.reverse_vertical,
         );
-        let image = graph_row_image.encode(self.cell_width_type, self.image_protocol);
-        self.encoded_image_map.insert(commit_hash.clone(), image);
+        let mut image =
+            graph_row_image.prepare(self.cell_width_type, self.image_protocol, image_id);
+        if let Some(upload_data) = image.take_upload_data() {
+            self.pending_uploads.push(upload_data);
+        }
+        self.prepared_image_map.insert(commit_hash.clone(), image);
+        self.image_ids.insert(image_id);
     }
-}
-
-#[derive(Debug, Default)]
-pub struct GraphImage {
-    pub images: FxHashMap<Vec<Edge>, GraphRowImage>,
 }
 
 pub struct GraphRowImage {
@@ -116,13 +143,36 @@ impl Debug for GraphRowImage {
 }
 
 impl GraphRowImage {
-    fn encode(&self, cell_width_type: CellWidthType, image_protocol: ImageProtocol) -> String {
+    fn prepare(
+        &self,
+        cell_width_type: CellWidthType,
+        image_protocol: ImageProtocol,
+        image_id: u32,
+    ) -> PreparedImage {
         let image_cell_width = match cell_width_type {
             CellWidthType::Double => self.cell_count * 2,
             CellWidthType::Single => self.cell_count,
         };
-        image_protocol.encode(&self.bytes, image_cell_width)
+        image_protocol.prepare_image(&self.bytes, image_cell_width, image_id)
     }
+}
+
+fn create_session_nonce() -> u32 {
+    let mut hasher = rustc_hash::FxHasher::default();
+    process::id().hash(&mut hasher);
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .hash(&mut hasher);
+    hasher.finish() as u32
+}
+
+fn graph_image_id(session_nonce: u32, commit_hash: &CommitHash) -> u32 {
+    let mut hasher = rustc_hash::FxHasher::default();
+    session_nonce.hash(&mut hasher);
+    commit_hash.hash(&mut hasher);
+    hasher.finish() as u32
 }
 
 #[derive(Debug)]
@@ -135,6 +185,7 @@ pub struct ImageParams {
     edge_colors: Vec<image::Rgba<u8>>,
     circle_edge_color: image::Rgba<u8>,
     background_color: image::Rgba<u8>,
+    antialias: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +195,11 @@ pub enum CellWidthType {
 }
 
 impl ImageParams {
-    pub fn new(graph_color_set: &GraphColorSet, cell_width_type: CellWidthType) -> Self {
+    pub fn new(
+        graph_color_set: &GraphColorSet,
+        cell_width_type: CellWidthType,
+        antialias: bool,
+    ) -> Self {
         let (width, height, line_width, circle_inner_radius, circle_outer_radius) =
             match cell_width_type {
                 CellWidthType::Double => (50, 50, 5, 10, 13),
@@ -166,6 +221,7 @@ impl ImageParams {
             edge_colors,
             circle_edge_color,
             background_color,
+            antialias,
         }
     }
 
@@ -182,17 +238,23 @@ impl ImageParams {
     }
 }
 
-fn build_single_graph_row_image(
+pub fn build_single_graph_row_image(
     graph: &Graph<'_>,
     image_params: &ImageParams,
-    drawing_pixels: &DrawingPixels,
+    drawing_pixels: &mut DrawingPixels,
+    graph_style: GraphStyle,
+    image_width_mode: GraphImageWidthMode,
     commit_hash: &CommitHash,
-    reverse_vertical: bool,
 ) -> GraphRowImage {
     let (pos_x, pos_y) = graph.commit_pos_map[&commit_hash];
     let edges = &graph.edges[pos_y];
 
-    let cell_count = graph.max_pos_x + 1;
+    let max_pos_x = match image_width_mode {
+        GraphImageWidthMode::Compact => edges.iter().map(|e| e.pos_x).fold(pos_x, usize::max),
+        GraphImageWidthMode::Fixed => graph.max_pos_x,
+    };
+
+    let cell_count = max_pos_x + 1;
 
     calc_graph_row_image(
         pos_x,
@@ -200,50 +262,45 @@ fn build_single_graph_row_image(
         edges,
         image_params,
         drawing_pixels,
-        reverse_vertical,
+        graph_style,
     )
-}
-
-pub fn build_graph_image(
-    graph: &Graph<'_>,
-    image_params: &ImageParams,
-    drawing_pixels: &DrawingPixels,
-    reverse_vertical: bool,
-) -> GraphImage {
-    let graph_row_sources: FxHashSet<(usize, &Vec<Edge>)> = graph
-        .commits
-        .iter()
-        .map(|commit| {
-            let (pos_x, pos_y) = graph.commit_pos_map[&commit.commit_hash];
-            let edges = &graph.edges[pos_y];
-            (pos_x, edges)
-        })
-        .collect();
-
-    let cell_count = graph.max_pos_x + 1;
-
-    let images = graph_row_sources
-        .into_par_iter()
-        .map(|(pos_x, edges)| {
-            let graph_row_image = calc_graph_row_image(
-                pos_x,
-                cell_count,
-                edges,
-                image_params,
-                drawing_pixels,
-                reverse_vertical,
-            );
-            (edges.clone(), graph_row_image)
-        })
-        .collect();
-
-    GraphImage { images }
 }
 
 type Pixels = FxHashSet<(i32, i32)>;
 
+// For fixed ImageParams, colors and absolute columns do not affect the shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ConnectionKey {
+    corner_type: EdgeType,
+    distance: usize,
+}
+
+impl ConnectionKey {
+    fn new(side: &Edge, corner: &Edge) -> Self {
+        Self {
+            corner_type: corner.edge_type,
+            distance: side.pos_x.abs_diff(corner.pos_x),
+        }
+    }
+
+    fn normalized_edges(self) -> (Edge, Edge) {
+        let (side_type, side_x, corner_x) = match self.corner_type {
+            EdgeType::RightTop | EdgeType::RightBottom => (EdgeType::Right, 0, self.distance),
+            EdgeType::LeftTop | EdgeType::LeftBottom => (EdgeType::Left, self.distance, 0),
+            _ => unreachable!(),
+        };
+        (
+            Edge::new(side_type, side_x, 0),
+            Edge::new(self.corner_type, corner_x, 0),
+        )
+    }
+}
+
 #[derive(Debug)]
 pub struct DrawingPixels {
+    antialias: Option<antialias::Masks>,
+    diagonal_connections: FxHashMap<ConnectionKey, Pixels>,
+    curved_connections: FxHashMap<ConnectionKey, Pixels>,
     circle: Pixels,
     circle_edge: Pixels,
     vertical_edge: Pixels,
@@ -274,6 +331,11 @@ impl DrawingPixels {
         let left_bottom_edge = calc_left_bottom_edge_drawing_pixels(image_params);
 
         Self {
+            diagonal_connections: FxHashMap::default(),
+            curved_connections: FxHashMap::default(),
+            antialias: image_params
+                .antialias
+                .then(|| antialias::Masks::new(image_params)),
             circle,
             circle_edge,
             vertical_edge,
@@ -287,6 +349,32 @@ impl DrawingPixels {
             right_bottom_edge,
             left_bottom_edge,
         }
+    }
+
+    fn diagonal_connection_pixels(
+        &mut self,
+        side: &Edge,
+        corner: &Edge,
+        params: &ImageParams,
+    ) -> &Pixels {
+        let key = ConnectionKey::new(side, corner);
+        self.diagonal_connections.entry(key).or_insert_with(|| {
+            let (side, corner) = key.normalized_edges();
+            calc_diagonal_connection_drawing_pixels(&side, &corner, params)
+        })
+    }
+
+    fn curved_connection_pixels(
+        &mut self,
+        side: &Edge,
+        corner: &Edge,
+        params: &ImageParams,
+    ) -> &Pixels {
+        let key = ConnectionKey::new(side, corner);
+        self.curved_connections.entry(key).or_insert_with(|| {
+            let (side, corner) = key.normalized_edges();
+            calc_curved_connection_drawing_pixels(&side, &corner, params)
+        })
     }
 }
 
@@ -336,12 +424,13 @@ fn calc_circle_drawing_pixels(image_params: &ImageParams, radius: i32) -> Pixels
 
 fn calc_vertical_edge_drawing_pixels(image_params: &ImageParams) -> Pixels {
     let center_x = (image_params.width / 2) as i32;
-    let half_line_width = (image_params.line_width as i32) / 2;
+    let line_width = image_params.line_width as i32;
+    let x_start = center_x - line_width / 2;
 
     let mut pixels = Pixels::default();
-    for y in 0..image_params.height {
-        for x in (center_x - half_line_width)..=(center_x + half_line_width) {
-            pixels.insert((x, y as i32));
+    for y in 0..image_params.height as i32 {
+        for x in x_start..(x_start + line_width) {
+            pixels.insert((x, y));
         }
     }
     pixels
@@ -349,12 +438,13 @@ fn calc_vertical_edge_drawing_pixels(image_params: &ImageParams) -> Pixels {
 
 fn calc_horizontal_edge_drawing_pixels(image_params: &ImageParams) -> Pixels {
     let center_y = (image_params.height / 2) as i32;
-    let half_line_width = (image_params.line_width as i32) / 2;
+    let line_width = image_params.line_width as i32;
+    let y_start = center_y - line_width / 2;
 
     let mut pixels = Pixels::default();
-    for y in (center_y - half_line_width)..=(center_y + half_line_width) {
-        for x in 0..image_params.width {
-            pixels.insert((x as i32, y));
+    for y in y_start..(y_start + line_width) {
+        for x in 0..image_params.width as i32 {
+            pixels.insert((x, y));
         }
     }
     pixels
@@ -362,13 +452,14 @@ fn calc_horizontal_edge_drawing_pixels(image_params: &ImageParams) -> Pixels {
 
 fn calc_up_edge_drawing_pixels(image_params: &ImageParams) -> Pixels {
     let center_x = (image_params.width / 2) as i32;
-    let half_line_width = (image_params.line_width as i32) / 2;
+    let line_width = image_params.line_width as i32;
+    let x_start = center_x - line_width / 2;
     let circle_center_y = (image_params.height / 2) as i32;
     let circle_outer_radius = image_params.circle_outer_radius as i32;
 
     let mut pixels = Pixels::default();
     for y in 0..(circle_center_y - circle_outer_radius) {
-        for x in (center_x - half_line_width)..=(center_x + half_line_width) {
+        for x in x_start..(x_start + line_width) {
             pixels.insert((x, y));
         }
     }
@@ -377,13 +468,14 @@ fn calc_up_edge_drawing_pixels(image_params: &ImageParams) -> Pixels {
 
 fn calc_down_edge_drawing_pixels(image_params: &ImageParams) -> Pixels {
     let center_x = (image_params.width / 2) as i32;
-    let half_line_width = (image_params.line_width as i32) / 2;
+    let line_width = image_params.line_width as i32;
+    let x_start = center_x - line_width / 2;
     let circle_center_y = (image_params.height / 2) as i32;
     let circle_outer_radius = image_params.circle_outer_radius as i32;
 
     let mut pixels = Pixels::default();
     for y in (circle_center_y + circle_outer_radius + 1)..(image_params.height as i32) {
-        for x in (center_x - half_line_width)..=(center_x + half_line_width) {
+        for x in x_start..(x_start + line_width) {
             pixels.insert((x, y));
         }
     }
@@ -392,12 +484,13 @@ fn calc_down_edge_drawing_pixels(image_params: &ImageParams) -> Pixels {
 
 fn calc_left_edge_drawing_pixels(image_params: &ImageParams) -> Pixels {
     let center_y = (image_params.height / 2) as i32;
-    let half_line_width = (image_params.line_width as i32) / 2;
+    let line_width = image_params.line_width as i32;
+    let y_start = center_y - line_width / 2;
     let circle_center_x = (image_params.width / 2) as i32;
     let circle_outer_radius = image_params.circle_outer_radius as i32;
 
     let mut pixels = Pixels::default();
-    for y in (center_y - half_line_width)..=(center_y + half_line_width) {
+    for y in y_start..(y_start + line_width) {
         for x in 0..(circle_center_x - circle_outer_radius) {
             pixels.insert((x, y));
         }
@@ -407,13 +500,14 @@ fn calc_left_edge_drawing_pixels(image_params: &ImageParams) -> Pixels {
 
 fn calc_right_edge_drawing_pixels(image_params: &ImageParams) -> Pixels {
     let center_y = (image_params.height / 2) as i32;
-    let half_line_width = (image_params.line_width as i32) / 2;
+    let line_width = image_params.line_width as i32;
+    let y_start = center_y - line_width / 2;
     let circle_center_x = (image_params.width / 2) as i32;
     let circle_outer_radius = image_params.circle_outer_radius as i32;
 
     let mut pixels = Pixels::default();
-    for y in (center_y - half_line_width)..=(center_y + half_line_width) {
-        for x in (circle_center_x + circle_outer_radius + 1)..=(image_params.width as i32) {
+    for y in y_start..(y_start + line_width) {
+        for x in (circle_center_x + circle_outer_radius + 1)..(image_params.width as i32) {
             pixels.insert((x, y));
         }
     }
@@ -486,7 +580,8 @@ fn calc_corner_edge_drawing_pixels(
     // Bresenham's circle algorithm
     let curve_center_x = base_center_x;
     let curve_center_y = base_center_y;
-    let half_line_width = (image_params.line_width as i32) / 2;
+    let line_width = image_params.line_width as i32;
+    let half_line_width = line_width / 2;
     let adjust = if image_params.line_width.is_multiple_of(2) {
         0
     } else {
@@ -564,7 +659,8 @@ fn calc_corner_edge_drawing_pixels(
             (base_center_y, base_center_y + y_offset)
         };
         let center_x = (image_params.width / 2) as i32;
-        for x in (center_x - half_line_width)..=(center_x + half_line_width) {
+        let x_start = center_x - line_width / 2;
+        for x in x_start..(x_start + line_width) {
             for y in ys..ye {
                 pixels.insert((x, y));
             }
@@ -577,7 +673,8 @@ fn calc_corner_edge_drawing_pixels(
             (base_center_x, base_center_x + x_offset)
         };
         let center_y = (image_params.height / 2) as i32;
-        for y in (center_y - half_line_width)..=(center_y + half_line_width) {
+        let y_start = center_y - line_width / 2;
+        for y in y_start..(y_start + line_width) {
             for x in xs..xe {
                 pixels.insert((x, y));
             }
@@ -587,28 +684,63 @@ fn calc_corner_edge_drawing_pixels(
     pixels
 }
 
-fn calc_graph_row_image(
+pub fn calc_graph_row_image(
     commit_pos_x: usize,
     cell_count: usize,
     edges: &[Edge],
     image_params: &ImageParams,
-    drawing_pixels: &DrawingPixels,
-    reverse_vertical: bool,
+    drawing_pixels: &mut DrawingPixels,
+    graph_style: GraphStyle,
 ) -> GraphRowImage {
     let image_width = (image_params.width as usize * cell_count) as u32;
     let image_height = image_params.height as u32;
+
+    // Paint whole lanes from left to right, so higher lane indices cover lower ones.
+    let draw_order_key = |e: &Edge| (e.associated_line_pos_x, e.pos_x, e.edge_type);
+    let ordered_edges = if edges.is_sorted_by_key(draw_order_key) {
+        Cow::Borrowed(edges)
+    } else {
+        let mut ordered_edges = edges.to_vec();
+        ordered_edges.sort_unstable_by_key(draw_order_key);
+        Cow::Owned(ordered_edges)
+    };
+    let edges = ordered_edges.as_ref();
+
+    if image_params.antialias {
+        let image = antialias::render(
+            commit_pos_x,
+            cell_count,
+            edges,
+            image_params,
+            drawing_pixels,
+            graph_style,
+        );
+        return GraphRowImage {
+            bytes: build_image(&image, image_width, image_height),
+            cell_count,
+        };
+    }
 
     let mut img_buf = image::ImageBuffer::new(image_width, image_height);
 
     draw_background(&mut img_buf, image_params);
     draw_commit_circle(&mut img_buf, commit_pos_x, image_params, drawing_pixels);
 
-    for edge in edges {
-        draw_edge(&mut img_buf, edge, image_params, drawing_pixels)
-    }
-
-    if reverse_vertical {
-        imageops::flip_vertical_in_place(&mut img_buf);
+    for lane_edges in edges.chunk_by(|a, b| a.associated_line_pos_x == b.associated_line_pos_x) {
+        for edge in lane_edges {
+            if graph_style == GraphStyle::Rounded || edge.edge_type.is_vertically_related() {
+                draw_edge(&mut img_buf, edge, image_params, drawing_pixels);
+            }
+        }
+        if graph_style != GraphStyle::Rounded {
+            draw_connected_edges(
+                &mut img_buf,
+                lane_edges,
+                image_params,
+                drawing_pixels,
+                graph_style,
+            );
+        }
     }
 
     let bytes = build_image(&img_buf, image_width, image_height);
@@ -691,6 +823,246 @@ fn draw_edge(
     }
 }
 
+fn edge_connections(edges: &[Edge]) -> impl Iterator<Item = (&Edge, &Edge)> {
+    edges.iter().filter_map(|corner| {
+        let side_type = match corner.edge_type {
+            EdgeType::RightBottom | EdgeType::RightTop => EdgeType::Right,
+            EdgeType::LeftBottom | EdgeType::LeftTop => EdgeType::Left,
+            _ => return None,
+        };
+        let side = edges.iter().find(|e| {
+            e.edge_type == side_type && e.associated_line_pos_x == corner.associated_line_pos_x
+        })?;
+        Some((side, corner))
+    })
+}
+
+fn draw_connected_edges(
+    img_buf: &mut image::ImageBuffer<image::Rgba<u8>, Vec<u8>>,
+    edges: &[Edge],
+    image_params: &ImageParams,
+    drawing_pixels: &mut DrawingPixels,
+    graph_style: GraphStyle,
+) {
+    for (side, corner) in edge_connections(edges) {
+        let color = image_params.edge_color(side.associated_line_pos_x);
+        let x_offset = (side.pos_x.min(corner.pos_x) * image_params.width as usize) as i32;
+        let pixels = match graph_style {
+            GraphStyle::Angular => {
+                drawing_pixels.diagonal_connection_pixels(side, corner, image_params)
+            }
+            GraphStyle::Curved => {
+                drawing_pixels.curved_connection_pixels(side, corner, image_params)
+            }
+            GraphStyle::Rounded => unreachable!(),
+        };
+        draw_connection_pixels(img_buf, pixels, x_offset, color);
+    }
+}
+
+fn draw_connection_pixels(
+    img_buf: &mut image::RgbaImage,
+    pixels: &Pixels,
+    x_offset: i32,
+    color: image::Rgba<u8>,
+) {
+    for &(x, y) in pixels {
+        let x = x + x_offset;
+        if x >= 0 && y >= 0 && x < img_buf.width() as i32 && y < img_buf.height() as i32 {
+            *img_buf.get_pixel_mut(x as u32, y as u32) = color;
+        }
+    }
+}
+
+fn calc_diagonal_connection_drawing_pixels(
+    side: &Edge,
+    corner: &Edge,
+    params: &ImageParams,
+) -> Pixels {
+    let (vertices, ys, x_start) = diagonal_connection(side, corner, params);
+    let (min_x, min_y, max_x, max_y) = bounding_box_u32(&vertices);
+    let mut pixels = Pixels::default();
+    for y in min_y..max_y.min(u32::from(params.height)) {
+        for x in min_x..max_x {
+            let p = Point::new(x as f64 + 0.5, y as f64 + 0.5);
+            if p.is_inside_polygon(&vertices) {
+                pixels.insert((x as i32, y as i32));
+            }
+        }
+    }
+    for y in ys {
+        for x in x_start..x_start + i32::from(params.line_width) {
+            pixels.insert((x, y as i32));
+        }
+    }
+    pixels
+}
+
+fn diagonal_connection(
+    side: &Edge,
+    corner: &Edge,
+    image_params: &ImageParams,
+) -> ([Point; 4], std::ops::Range<u32>, i32) {
+    let half_width = f64::from(image_params.line_width) / 2.0;
+    // Keep the existing diagonal-to-vertical junction for each cell aspect ratio.
+    let y_offset = if image_params.width == image_params.height {
+        f64::from(image_params.height) / 10.0
+    } else {
+        f64::from(image_params.height) / 2.0 - f64::from(image_params.corner_radius())
+    };
+    let turns_up = matches!(
+        corner.edge_type,
+        EdgeType::RightBottom | EdgeType::LeftBottom
+    );
+    let start = Point::new(
+        (side.pos_x * image_params.width as usize) as f64 + f64::from(image_params.width) / 2.0,
+        f64::from(image_params.height) / 2.0,
+    );
+    let end = Point::new(
+        (corner.pos_x * image_params.width as usize) as f64 + f64::from(image_params.width) / 2.0,
+        if turns_up {
+            y_offset
+        } else {
+            f64::from(image_params.height) - y_offset
+        },
+    );
+    let unit = (end - start).normalize();
+    let normal = unit.perpendicular();
+    let line_start = start + unit * f64::from(image_params.circle_outer_radius);
+    let line_start_1 = line_start + normal * half_width;
+    let line_start_2 = line_start - normal * half_width;
+    let slope = unit.y / unit.x;
+    let (x1, x2) = if turns_up {
+        (end.x + half_width, end.x - half_width)
+    } else {
+        (end.x - half_width, end.x + half_width)
+    };
+    let corner_1 = Point::new(x1, line_start_1.y + slope * (x1 - line_start_1.x));
+    let corner_2 = Point::new(x2, line_start_2.y + slope * (x2 - line_start_2.x));
+    let ys = if turns_up {
+        0..corner_1.y.max(corner_2.y) as u32
+    } else {
+        (corner_1.y.min(corner_2.y) as u32 + 1)..u32::from(image_params.height)
+    };
+    let x_start = end.x as i32 - i32::from(image_params.line_width) / 2;
+    (
+        [line_start_1, corner_1, corner_2, line_start_2],
+        ys,
+        x_start,
+    )
+}
+
+fn curved_connection_points(side: &Edge, corner: &Edge, image_params: &ImageParams) -> [Point; 4] {
+    let direction = if side.edge_type == EdgeType::Right {
+        1.0
+    } else {
+        -1.0
+    };
+    // Align stroke centers with the existing straight-edge pixel masks.
+    let pixel_offset = f64::from(image_params.line_width % 2) / 2.0;
+    let center_y = f64::from(image_params.height / 2) + pixel_offset;
+    let start_x = (side.pos_x * image_params.width as usize) as f64
+        + f64::from(image_params.width / 2)
+        + 0.5
+        + direction * (f64::from(image_params.circle_outer_radius) + 1.0);
+    let end_x = (corner.pos_x * image_params.width as usize) as f64
+        + f64::from(image_params.width / 2)
+        + pixel_offset;
+    let end_y = match corner.edge_type {
+        EdgeType::RightBottom | EdgeType::LeftBottom => 0.0,
+        _ => f64::from(image_params.height),
+    };
+
+    // Leave the circle horizontally and meet the row boundary vertically.
+    // Control points stay within the connection's existing row and columns.
+    [
+        Point::new(start_x, center_y),
+        Point::new(start_x + (end_x - start_x) * 0.60, center_y),
+        Point::new(end_x, end_y + (center_y - end_y) * 0.65),
+        Point::new(end_x, end_y),
+    ]
+}
+
+fn bezier_point(points: &[Point; 4], t: f64) -> Point {
+    let u = 1.0 - t;
+    Point::new(
+        u * u * u * points[0].x
+            + 3.0 * u * u * t * points[1].x
+            + 3.0 * u * t * t * points[2].x
+            + t * t * t * points[3].x,
+        u * u * u * points[0].y
+            + 3.0 * u * u * t * points[1].y
+            + 3.0 * u * t * t * points[2].y
+            + t * t * t * points[3].y,
+    )
+}
+
+fn calc_curved_connection_drawing_pixels(
+    side: &Edge,
+    corner: &Edge,
+    params: &ImageParams,
+) -> Pixels {
+    let points = curved_connection_points(side, corner, params);
+    let radius = f64::from(params.line_width) / 2.0;
+    let mut pixels = Pixels::default();
+    let direction = (points[3].x - points[0].x).signum();
+    let steps = (((points[3].x - points[0].x).abs() + (points[3].y - points[0].y).abs()) * 3.0)
+        .ceil() as usize;
+    let boundary_y = if points[3].y == 0.0 {
+        0
+    } else {
+        u32::from(params.height) - 1
+    };
+    // Approximate the curve with short segments and fill pixels within the stroke.
+    let steps = steps.max(32);
+    let mut start = points[0];
+    for step in 1..=steps {
+        let end = bezier_point(&points, step as f64 / steps as f64);
+        let segment = end - start;
+        let length_squared = segment.dot(segment);
+        let bounds = [
+            Point::new(
+                start.x.min(end.x) - radius - 1.0,
+                start.y.min(end.y) - radius - 1.0,
+            ),
+            Point::new(
+                start.x.max(end.x) + radius + 1.0,
+                start.y.max(end.y) + radius + 1.0,
+            ),
+        ];
+        let (min_x, min_y, max_x, max_y) = bounding_box_u32(&bounds);
+        for y in min_y..max_y.min(u32::from(params.height)) {
+            if y == boundary_y {
+                continue;
+            }
+            for x in min_x..max_x {
+                let pixel_center = Point::new(x as f64 + 0.5, y as f64 + 0.5);
+                // Keep the same circle-side endpoint, with a flat stroke cap.
+                if (pixel_center.x - points[0].x) * direction < 0.0 {
+                    continue;
+                }
+                let t = if length_squared == 0.0 {
+                    0.0
+                } else {
+                    ((pixel_center - start).dot(segment) / length_squared).clamp(0.0, 1.0)
+                };
+                let distance = (pixel_center - (start + segment * t)).length();
+                if distance <= radius {
+                    pixels.insert((x as i32, y as i32));
+                }
+            }
+        }
+        start = end;
+    }
+
+    // Match the existing vertical mask exactly at the row boundary.
+    let x_start = (points[3].x - radius) as i32;
+    for x in x_start..x_start + i32::from(params.line_width) {
+        pixels.insert((x, boundary_y as i32));
+    }
+    pixels
+}
+
 fn build_image(img_buf: &[u8], image_width: u32, image_height: u32) -> Vec<u8> {
     let mut bytes = Cursor::new(Vec::new());
     image::write_buffer_with_format(
@@ -710,109 +1082,193 @@ mod tests {
     use std::path::Path;
 
     use image::GenericImage;
-
-    use crate::config::GraphColorConfig;
-
-    use super::*;
+    use rstest::rstest;
     use EdgeType::*;
 
+    use super::*;
+    use crate::{config::GraphColorConfig, test_support::image_snapshot::compare_image_snapshot};
+
     const OUTPUT_DIR: &str = "./out/ut/graph/image";
+    const SNAPSHOT_DIR: &str = "./tests/graph/image";
 
     type TestParam = (usize, Vec<(EdgeType, usize, usize)>);
 
-    // Note: The output contents are not verified by the code.
-
-    #[test]
-    fn test_calc_graph_row_image_default_params() {
+    #[rstest]
+    #[case("default_params_rounded", GraphStyle::Rounded)]
+    #[case("default_params_angular", GraphStyle::Angular)]
+    #[case("default_params_curved", GraphStyle::Curved)]
+    fn test_calc_graph_row_image_default_params(
+        #[case] file_name: &str,
+        #[case] graph_style: GraphStyle,
+        #[values(false, true)] antialias: bool,
+    ) {
         let params = simple_test_params();
         let cell_count = 4;
         let graph_color_config = GraphColorConfig::default();
         let graph_color_set = GraphColorSet::new(&graph_color_config);
         let cell_width_type = CellWidthType::Double;
-        let image_params = ImageParams::new(&graph_color_set, cell_width_type);
+        let image_params = ImageParams::new(&graph_color_set, cell_width_type, antialias);
         let drawing_pixels = DrawingPixels::new(&image_params);
-        let file_name = "default_params";
 
-        test_calc_graph_row_image(params, cell_count, image_params, drawing_pixels, file_name);
+        test_calc_graph_row_image(
+            params,
+            cell_count,
+            image_params,
+            drawing_pixels,
+            graph_style,
+            file_name,
+        );
     }
 
-    #[test]
-    fn test_calc_graph_row_image_wide_image() {
+    #[rstest]
+    #[case("wide_image_rounded", GraphStyle::Rounded)]
+    #[case("wide_image_angular", GraphStyle::Angular)]
+    #[case("wide_image_curved", GraphStyle::Curved)]
+    fn test_calc_graph_row_image_wide_image(
+        #[case] file_name: &str,
+        #[case] graph_style: GraphStyle,
+        #[values(false, true)] antialias: bool,
+    ) {
         let params = simple_test_params();
         let cell_count = 4;
         let graph_color_config = GraphColorConfig::default();
         let graph_color_set = GraphColorSet::new(&graph_color_config);
         let cell_width_type = CellWidthType::Double;
-        let mut image_params = ImageParams::new(&graph_color_set, cell_width_type);
+        let mut image_params = ImageParams::new(&graph_color_set, cell_width_type, antialias);
         image_params.width = 100;
         let drawing_pixels = DrawingPixels::new(&image_params);
-        let file_name = "wide_image";
 
-        test_calc_graph_row_image(params, cell_count, image_params, drawing_pixels, file_name);
+        test_calc_graph_row_image(
+            params,
+            cell_count,
+            image_params,
+            drawing_pixels,
+            graph_style,
+            file_name,
+        );
     }
 
-    #[test]
-    fn test_calc_graph_row_image_tall_image() {
+    #[rstest]
+    #[case("tall_image_rounded", GraphStyle::Rounded)]
+    #[case("tall_image_angular", GraphStyle::Angular)]
+    #[case("tall_image_curved", GraphStyle::Curved)]
+    fn test_calc_graph_row_image_tall_image(
+        #[case] file_name: &str,
+        #[case] graph_style: GraphStyle,
+        #[values(false, true)] antialias: bool,
+    ) {
         let params = simple_test_params();
         let cell_count = 4;
         let graph_color_config = GraphColorConfig::default();
         let graph_color_set = GraphColorSet::new(&graph_color_config);
         let cell_width_type = CellWidthType::Double;
-        let mut image_params = ImageParams::new(&graph_color_set, cell_width_type);
+        let mut image_params = ImageParams::new(&graph_color_set, cell_width_type, antialias);
         image_params.height = 100;
         let drawing_pixels = DrawingPixels::new(&image_params);
-        let file_name = "tall_image";
 
-        test_calc_graph_row_image(params, cell_count, image_params, drawing_pixels, file_name);
+        test_calc_graph_row_image(
+            params,
+            cell_count,
+            image_params,
+            drawing_pixels,
+            graph_style,
+            file_name,
+        );
     }
 
-    #[test]
-    fn test_calc_graph_row_image_single_cell_width() {
+    #[rstest]
+    #[case("single_cell_width_rounded", GraphStyle::Rounded)]
+    #[case("single_cell_width_angular", GraphStyle::Angular)]
+    #[case("single_cell_width_curved", GraphStyle::Curved)]
+    fn test_calc_graph_row_image_single_cell_width(
+        #[case] file_name: &str,
+        #[case] graph_style: GraphStyle,
+        #[values(false, true)] antialias: bool,
+    ) {
         let params = simple_test_params();
         let cell_count = 4;
         let graph_color_config = GraphColorConfig::default();
         let graph_color_set = GraphColorSet::new(&graph_color_config);
         let cell_width_type = CellWidthType::Single;
-        let image_params = ImageParams::new(&graph_color_set, cell_width_type);
+        let image_params = ImageParams::new(&graph_color_set, cell_width_type, antialias);
         let drawing_pixels = DrawingPixels::new(&image_params);
-        let file_name = "single_cell_width";
 
-        test_calc_graph_row_image(params, cell_count, image_params, drawing_pixels, file_name);
+        test_calc_graph_row_image(
+            params,
+            cell_count,
+            image_params,
+            drawing_pixels,
+            graph_style,
+            file_name,
+        );
     }
 
-    #[test]
-    fn test_calc_graph_row_image_circle_radius() {
+    #[rstest]
+    #[case("circle_radius_rounded", GraphStyle::Rounded)]
+    #[case("circle_radius_angular", GraphStyle::Angular)]
+    #[case("circle_radius_curved", GraphStyle::Curved)]
+    fn test_calc_graph_row_image_circle_radius(
+        #[case] file_name: &str,
+        #[case] graph_style: GraphStyle,
+        #[values(false, true)] antialias: bool,
+    ) {
         let params = straight_test_params();
         let cell_count = 2;
         let graph_color_config = GraphColorConfig::default();
         let graph_color_set = GraphColorSet::new(&graph_color_config);
         let cell_width_type = CellWidthType::Double;
-        let mut image_params = ImageParams::new(&graph_color_set, cell_width_type);
+        let mut image_params = ImageParams::new(&graph_color_set, cell_width_type, antialias);
         image_params.circle_inner_radius = 5;
         image_params.circle_outer_radius = 12;
         let drawing_pixels = DrawingPixels::new(&image_params);
-        let file_name = "circle_radius";
 
-        test_calc_graph_row_image(params, cell_count, image_params, drawing_pixels, file_name);
+        test_calc_graph_row_image(
+            params,
+            cell_count,
+            image_params,
+            drawing_pixels,
+            graph_style,
+            file_name,
+        );
     }
 
-    #[test]
-    fn test_calc_graph_row_image_line_width() {
+    #[rstest]
+    #[case("line_width_rounded", GraphStyle::Rounded)]
+    #[case("line_width_angular", GraphStyle::Angular)]
+    #[case("line_width_curved", GraphStyle::Curved)]
+    fn test_calc_graph_row_image_line_width(
+        #[case] file_name: &str,
+        #[case] graph_style: GraphStyle,
+        #[values(false, true)] antialias: bool,
+    ) {
         let params = straight_test_params();
         let cell_count = 2;
         let graph_color_config = GraphColorConfig::default();
         let graph_color_set = GraphColorSet::new(&graph_color_config);
         let cell_width_type = CellWidthType::Double;
-        let mut image_params = ImageParams::new(&graph_color_set, cell_width_type);
+        let mut image_params = ImageParams::new(&graph_color_set, cell_width_type, antialias);
         image_params.line_width = 1;
         let drawing_pixels = DrawingPixels::new(&image_params);
-        let file_name = "line_width";
 
-        test_calc_graph_row_image(params, cell_count, image_params, drawing_pixels, file_name);
+        test_calc_graph_row_image(
+            params,
+            cell_count,
+            image_params,
+            drawing_pixels,
+            graph_style,
+            file_name,
+        );
     }
 
-    #[test]
-    fn test_calc_graph_row_image_color() {
+    #[rstest]
+    #[case("color_rounded", GraphStyle::Rounded)]
+    #[case("color_angular", GraphStyle::Angular)]
+    #[case("color_curved", GraphStyle::Curved)]
+    fn test_calc_graph_row_image_color(
+        #[case] file_name: &str,
+        #[case] graph_style: GraphStyle,
+        #[values(false, true)] antialias: bool,
+    ) {
         let params = branches_test_params();
         let cell_count = 7;
         let graph_color_config = GraphColorConfig {
@@ -827,11 +1283,267 @@ mod tests {
         };
         let graph_color_set = GraphColorSet::new(&graph_color_config);
         let cell_width_type = CellWidthType::Double;
-        let image_params = ImageParams::new(&graph_color_set, cell_width_type);
+        let image_params = ImageParams::new(&graph_color_set, cell_width_type, antialias);
         let drawing_pixels = DrawingPixels::new(&image_params);
-        let file_name = "color";
 
-        test_calc_graph_row_image(params, cell_count, image_params, drawing_pixels, file_name);
+        test_calc_graph_row_image(
+            params,
+            cell_count,
+            image_params,
+            drawing_pixels,
+            graph_style,
+            file_name,
+        );
+    }
+
+    #[rstest]
+    fn test_lane_paint_order(
+        #[values(GraphStyle::Rounded, GraphStyle::Angular, GraphStyle::Curved)] style: GraphStyle,
+        #[values(CellWidthType::Double, CellWidthType::Single)] cell_width_type: CellWidthType,
+        #[values(false, true)] antialias: bool,
+    ) {
+        let colors = GraphColorSet::new(&GraphColorConfig::default());
+        let params = ImageParams::new(&colors, cell_width_type, antialias);
+        let mut pixels = DrawingPixels::new(&params);
+        let render = |edges: &[Edge], pixels: &mut DrawingPixels| {
+            calc_graph_row_image(5, 6, edges, &params, pixels, style)
+        };
+        let left_connection = vec![
+            Edge::new(LeftTop, 0, 0),
+            Edge::new(Horizontal, 1, 0),
+            Edge::new(Horizontal, 2, 0),
+            Edge::new(Horizontal, 3, 0),
+            Edge::new(Left, 4, 0),
+        ];
+        let vertical = vec![Edge::new(Vertical, 1, 1)];
+        let right_connection = vec![
+            Edge::new(Right, 0, 4),
+            Edge::new(Horizontal, 1, 4),
+            Edge::new(Horizontal, 2, 4),
+            Edge::new(Horizontal, 3, 4),
+            Edge::new(RightTop, 4, 4),
+        ];
+        let short_connection = vec![
+            Edge::new(Right, 0, 3),
+            Edge::new(Horizontal, 1, 3),
+            Edge::new(Horizontal, 2, 3),
+            Edge::new(RightTop, 3, 3),
+        ];
+
+        for (lower, higher) in [
+            (left_connection, vertical.clone()),
+            (vertical, right_connection.clone()),
+            (short_connection, right_connection),
+        ] {
+            let lower_image = image::load_from_memory(&render(&lower, &mut pixels).bytes)
+                .unwrap()
+                .to_rgba8();
+            let higher_image = image::load_from_memory(&render(&higher, &mut pixels).bytes)
+                .unwrap()
+                .to_rgba8();
+            let lower_color = params.edge_color(lower[0].associated_line_pos_x);
+            let higher_color = params.edge_color(higher[0].associated_line_pos_x);
+            let mut edges = lower;
+            edges.extend(higher);
+            let combined = render(&edges, &mut pixels);
+            let combined_image = image::load_from_memory(&combined.bytes).unwrap().to_rgba8();
+            let mut overlap_count = 0;
+            for (x, y, pixel) in lower_image.enumerate_pixels() {
+                if *pixel == lower_color && *higher_image.get_pixel(x, y) == higher_color {
+                    assert_eq!(
+                        *combined_image.get_pixel(x, y),
+                        higher_color,
+                        "higher lane must cover lower lane at ({x}, {y})"
+                    );
+                    overlap_count += 1;
+                }
+            }
+            assert!(overlap_count > 0, "test lanes must overlap");
+
+            edges.reverse();
+            assert_eq!(combined.bytes, render(&edges, &mut pixels).bytes);
+            edges.rotate_left(1);
+            assert_eq!(combined.bytes, render(&edges, &mut pixels).bytes);
+        }
+    }
+
+    #[rstest]
+    #[case(RightTop)]
+    #[case(RightBottom)]
+    #[case(LeftTop)]
+    #[case(LeftBottom)]
+    fn test_connection_cache(
+        #[case] corner_type: EdgeType,
+        #[values(CellWidthType::Double, CellWidthType::Single)] cell_width_type: CellWidthType,
+        #[values(1, 2, 6)] distance: usize,
+        #[values(GraphStyle::Angular, GraphStyle::Curved)] style: GraphStyle,
+        #[values(false, true)] antialias: bool,
+    ) {
+        let colors = GraphColorSet::new(&GraphColorConfig {
+            branches: vec![
+                "#c8646480".into(),
+                "#64c864c0".into(),
+                "#6464c840".into(),
+                "#c8c864ff".into(),
+            ],
+            edge: "#ffffff90".into(),
+            background: "#00ff0070".into(),
+        });
+        let params = ImageParams::new(&colors, cell_width_type, antialias);
+        let mut pixels = DrawingPixels::new(&params);
+        assert!(pixels.diagonal_connections.is_empty());
+        assert!(pixels.curved_connections.is_empty());
+
+        for offset in [0, 3, 1] {
+            let (side_type, side_x, corner_x) = match corner_type {
+                RightTop | RightBottom => (Right, offset, offset + distance),
+                _ => (Left, offset + distance, offset),
+            };
+            let edges = [
+                Edge::new(side_type, side_x, offset + 1),
+                Edge::new(corner_type, corner_x, offset + 1),
+            ];
+            // Reuse the shape across colors, placements and image widths,
+            // including after a first rendering that clips the connection.
+            for cell_count in [side_x + 1, offset + distance + 1, offset + distance + 4] {
+                let cached =
+                    calc_graph_row_image(side_x, cell_count, &edges, &params, &mut pixels, style);
+                let fresh = calc_graph_row_image(
+                    side_x,
+                    cell_count,
+                    &edges,
+                    &params,
+                    &mut DrawingPixels::new(&params),
+                    style,
+                );
+                assert_eq!(cached.bytes, fresh.bytes);
+                let cache = match style {
+                    GraphStyle::Angular => &pixels.diagonal_connections,
+                    GraphStyle::Curved => &pixels.curved_connections,
+                    GraphStyle::Rounded => unreachable!(),
+                };
+                assert_eq!(cache.len(), usize::from(!antialias));
+            }
+        }
+    }
+
+    #[rstest]
+    #[case(CellWidthType::Double)]
+    #[case(CellWidthType::Single)]
+    fn test_curved_connection_positions(#[case] cell_width_type: CellWidthType) {
+        let colors = GraphColorSet::new(&GraphColorConfig::default());
+        let params = ImageParams::new(&colors, cell_width_type, false);
+        let mut pixels = DrawingPixels::new(&params);
+
+        for (commit_pos_x, edges) in simple_test_params() {
+            let edges: Vec<Edge> = edges
+                .into_iter()
+                .map(|(t, x, line)| Edge::new(t, x, line))
+                .collect();
+            let rounded = calc_graph_row_image(
+                commit_pos_x,
+                4,
+                &edges,
+                &params,
+                &mut pixels,
+                GraphStyle::Rounded,
+            );
+            let curved = calc_graph_row_image(
+                commit_pos_x,
+                4,
+                &edges,
+                &params,
+                &mut pixels,
+                GraphStyle::Curved,
+            );
+            assert_eq!(rounded.cell_count, curved.cell_count);
+            let rounded = image::load_from_memory(&rounded.bytes).unwrap().to_rgba8();
+            let curved = image::load_from_memory(&curved.bytes).unwrap().to_rgba8();
+            assert_eq!(rounded.dimensions(), curved.dimensions());
+            assert!(curved.pixels().all(|pixel| matches!(pixel[3], 0 | 255)));
+
+            for y in [0, rounded.height() - 1] {
+                for x in 0..rounded.width() {
+                    assert_eq!(rounded.get_pixel(x, y), curved.get_pixel(x, y));
+                }
+            }
+            let x_offset = (commit_pos_x * params.width as usize) as u32;
+            for &(x, y) in pixels.circle.union(&pixels.circle_edge) {
+                let (x, y) = (x as u32 + x_offset, y as u32);
+                assert_eq!(rounded.get_pixel(x, y), curved.get_pixel(x, y));
+            }
+            // Circle-side endpoints stay at the existing left/right positions.
+            for edge in edges.iter().filter(|e| matches!(e.edge_type, Left | Right)) {
+                let center_x =
+                    (edge.pos_x * params.width as usize) as u32 + u32::from(params.width / 2);
+                let offset = u32::from(params.circle_outer_radius) + 1;
+                let x = if edge.edge_type == Right {
+                    center_x + offset
+                } else {
+                    center_x - offset
+                };
+                let y = u32::from(params.height / 2);
+                assert_eq!(rounded.get_pixel(x, y), curved.get_pixel(x, y));
+            }
+        }
+    }
+
+    #[rstest]
+    #[case(GraphStyle::Rounded)]
+    #[case(GraphStyle::Angular)]
+    #[case(GraphStyle::Curved)]
+    fn test_antialias_connection_boundaries(
+        #[case] style: GraphStyle,
+        #[values(CellWidthType::Double, CellWidthType::Single)] cell_width_type: CellWidthType,
+    ) {
+        let colors = GraphColorSet::new(&GraphColorConfig::default());
+        let params = ImageParams::new(&colors, cell_width_type, false);
+        let mut pixels = DrawingPixels::new(&params);
+        let aa_params = ImageParams::new(&colors, cell_width_type, true);
+        let mut aa_pixels = DrawingPixels::new(&aa_params);
+        for (pos, edges) in simple_test_params() {
+            let edges: Vec<_> = edges
+                .into_iter()
+                .map(|(t, x, line)| Edge::new(t, x, line))
+                .collect();
+            let aliased = calc_graph_row_image(pos, 4, &edges, &params, &mut pixels, style);
+            let aa = calc_graph_row_image(pos, 4, &edges, &aa_params, &mut aa_pixels, style);
+            assert_eq!(aliased.cell_count, aa.cell_count);
+            let aliased = image::load_from_memory(&aliased.bytes).unwrap().to_rgba8();
+            let aa_image = image::load_from_memory(&aa.bytes).unwrap().to_rgba8();
+            assert_eq!(aliased.dimensions(), aa_image.dimensions());
+            assert!(aa_image.pixels().any(|p| p[3] > 0 && p[3] < 255));
+            for y in [0, aa_image.height() - 1] {
+                for x in 0..aa_image.width() {
+                    assert_eq!(
+                        aliased.get_pixel(x, y),
+                        aa_image.get_pixel(x, y),
+                        "boundary at ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[rstest]
+    fn test_antialias_circle_colors(#[values("#ffffff90", "#00000000")] edge: &str) {
+        let config = GraphColorConfig {
+            branches: vec!["#c8c86480".into()],
+            edge: edge.into(),
+            background: "#00ff0070".into(),
+        };
+        let colors = GraphColorSet::new(&config);
+        let params = ImageParams::new(&colors, CellWidthType::Double, true);
+        let mut pixels = DrawingPixels::new(&params);
+        let row = calc_graph_row_image(0, 1, &[], &params, &mut pixels, GraphStyle::Rounded);
+        let image = image::load_from_memory(&row.bytes).unwrap().to_rgba8();
+        assert_eq!(*image.get_pixel(25, 25), params.edge_color(0));
+        let outline = if params.circle_edge_color[3] == 0 {
+            params.background_color
+        } else {
+            params.circle_edge_color
+        };
+        assert_eq!(*image.get_pixel(25, 13), outline);
     }
 
     #[rustfmt::skip]
@@ -871,7 +1583,8 @@ mod tests {
         params: Vec<TestParam>,
         cell_count: usize,
         image_params: ImageParams,
-        drawing_pixels: DrawingPixels,
+        mut drawing_pixels: DrawingPixels,
+        graph_style: GraphStyle,
         file_name: &str,
     ) {
         let graph_row_images: Vec<GraphRowImage> = params
@@ -886,21 +1599,33 @@ mod tests {
                     cell_count,
                     &edges,
                     &image_params,
-                    &drawing_pixels,
-                    false,
+                    &mut drawing_pixels,
+                    graph_style,
                 )
             })
             .collect();
 
-        save_image(&graph_row_images, &image_params, cell_count, file_name);
+        let file_name = if image_params.antialias {
+            format!("{file_name}_antialias")
+        } else {
+            file_name.to_owned()
+        };
+        let image = build_test_image(&graph_row_images, &image_params, cell_count);
+        let result = compare_image_snapshot(
+            &image,
+            Path::new(SNAPSHOT_DIR),
+            Path::new(OUTPUT_DIR),
+            &file_name,
+        );
+        save_border_image(&image, &image_params, cell_count, &file_name);
+        result.unwrap_or_else(|error| panic!("{error}"));
     }
 
-    fn save_image(
+    fn build_test_image(
         graph_row_images: &[GraphRowImage],
         image_params: &ImageParams,
         cell_count: usize,
-        file_name: &str,
-    ) {
+    ) -> image::RgbaImage {
         let rows_len = graph_row_images.len() as u32;
         let image_width = image_params.width as u32 * cell_count as u32;
         let image_height = image_params.height as u32 * rows_len;
@@ -912,24 +1637,28 @@ mod tests {
             let image = image::load_from_memory(&graph_row_image.bytes).unwrap();
             let y = image_params.height as u32 * (rows_len - (i as u32) - 1);
             img_buf.copy_from(&image, 0, y).unwrap();
+        }
 
+        img_buf
+    }
+
+    fn save_border_image(
+        image: &image::RgbaImage,
+        image_params: &ImageParams,
+        cell_count: usize,
+        file_name: &str,
+    ) {
+        let mut bordered_image = image.clone();
+        for y in (0..image.height()).step_by(image_params.height as usize) {
             for x in 0..cell_count {
                 let x_offset = x as u32 * image_params.width as u32;
-                let y_offset = y;
-                draw_border(&mut img_buf, image_params, x_offset, y_offset);
+                draw_border(&mut bordered_image, image_params, x_offset, y);
             }
         }
 
-        create_output_dirs(OUTPUT_DIR);
-        let file_name = format!("{OUTPUT_DIR}/{file_name}.png");
-        image::save_buffer(
-            file_name,
-            &img_buf,
-            image_width,
-            image_height,
-            image::ColorType::Rgba8,
-        )
-        .unwrap();
+        bordered_image
+            .save(Path::new(OUTPUT_DIR).join(format!("{file_name}_borders.png")))
+            .unwrap();
     }
 
     fn draw_border(
@@ -949,10 +1678,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    fn create_output_dirs(path: &str) {
-        let path = Path::new(path);
-        std::fs::create_dir_all(path).unwrap();
     }
 }

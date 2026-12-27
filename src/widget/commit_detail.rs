@@ -1,4 +1,6 @@
-use chrono::{DateTime, FixedOffset};
+use std::rc::Rc;
+
+use jiff::{tz::TimeZone, ZonedDateTime};
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Layout, Rect},
@@ -8,8 +10,7 @@ use ratatui::{
 };
 
 use crate::{
-    color::ColorTheme,
-    config::UiDetailConfig,
+    app::AppContext,
     git::{Commit, FileChange, Ref},
 };
 
@@ -57,8 +58,7 @@ pub struct CommitDetail<'a> {
     commit: &'a Commit,
     changes: &'a Vec<FileChange>,
     refs: &'a Vec<Ref>,
-    config: &'a UiDetailConfig,
-    color_theme: &'a ColorTheme,
+    ctx: Rc<AppContext>,
 }
 
 impl<'a> CommitDetail<'a> {
@@ -66,15 +66,13 @@ impl<'a> CommitDetail<'a> {
         commit: &'a Commit,
         changes: &'a Vec<FileChange>,
         refs: &'a Vec<Ref>,
-        config: &'a UiDetailConfig,
-        color_theme: &'a ColorTheme,
+        ctx: Rc<AppContext>,
     ) -> Self {
         Self {
             commit,
             changes,
             refs,
-            config,
-            color_theme,
+            ctx,
         }
     }
 }
@@ -102,11 +100,11 @@ impl StatefulWidget for CommitDetail<'_> {
 impl CommitDetail<'_> {
     fn render_labels_paragraph(&self, lines: Vec<Line>, area: Rect, buf: &mut Buffer) {
         let paragraph = Paragraph::new(lines)
-            .style(Style::default().fg(self.color_theme.fg))
+            .style(Style::default().fg(self.ctx.color_theme.fg))
             .block(
                 Block::default()
                     .borders(Borders::TOP)
-                    .style(Style::default().fg(self.color_theme.divider_fg))
+                    .style(Style::default().fg(self.ctx.color_theme.divider_fg))
                     .padding(Padding::left(2)),
             );
         paragraph.render(area, buf);
@@ -114,11 +112,11 @@ impl CommitDetail<'_> {
 
     fn render_value_paragraph(&self, lines: Vec<Line>, area: Rect, buf: &mut Buffer) {
         let paragraph = Paragraph::new(lines)
-            .style(Style::default().fg(self.color_theme.fg))
+            .style(Style::default().fg(self.ctx.color_theme.fg))
             .block(
                 Block::default()
                     .borders(Borders::TOP)
-                    .style(Style::default().fg(self.color_theme.divider_fg))
+                    .style(Style::default().fg(self.ctx.color_theme.divider_fg))
                     .padding(Padding::new(1, 2, 0, 0)),
             );
         paragraph.render(area, buf);
@@ -128,26 +126,26 @@ impl CommitDetail<'_> {
         let mut label_lines: Vec<Line> = Vec::new();
         let mut value_lines: Vec<Line> = Vec::new();
 
-        label_lines.push(Line::raw("   Author: "));
+        label_lines.push(Line::from("   Author: ").fg(self.ctx.color_theme.detail_label_fg));
         label_lines.push(self.empty_line());
         value_lines.extend(self.author_lines());
 
         if is_author_committer_different(self.commit) {
-            label_lines.push(Line::raw("Committer: "));
+            label_lines.push(Line::from("Committer: ").fg(self.ctx.color_theme.detail_label_fg));
             label_lines.push(self.empty_line());
             value_lines.extend(self.committer_lines());
         }
 
-        label_lines.push(Line::raw("      SHA: "));
+        label_lines.push(Line::from("      SHA: ").fg(self.ctx.color_theme.detail_label_fg));
         value_lines.push(self.sha_line());
 
         if has_parent(self.commit) {
-            label_lines.push(Line::raw("  Parents: "));
+            label_lines.push(Line::from("  Parents: ").fg(self.ctx.color_theme.detail_label_fg));
             value_lines.push(self.parents_line());
         }
 
         if has_refs(self.refs) {
-            label_lines.push(Line::raw("     Refs: "));
+            label_lines.push(Line::from("     Refs: ").fg(self.ctx.color_theme.detail_label_fg));
             value_lines.push(self.refs_line());
         }
 
@@ -180,27 +178,35 @@ impl CommitDetail<'_> {
         &'a self,
         name: &'a str,
         email: &'a str,
-        date: &'a DateTime<FixedOffset>,
+        date: &'a ZonedDateTime,
     ) -> Vec<Line<'a>> {
-        let date_str = if self.config.date_local {
-            let local = date.with_timezone(&chrono::Local);
-            local.format(&self.config.date_format).to_string()
+        let date_str = if self.ctx.ui_config.detail.date_local {
+            let local = date.with_time_zone(TimeZone::system());
+            local
+                .strftime(&self.ctx.ui_config.detail.date_format)
+                .to_string()
         } else {
-            date.format(&self.config.date_format).to_string()
+            date.strftime(&self.ctx.ui_config.detail.date_format)
+                .to_string()
         };
         vec![
             Line::from(vec![
-                name.into(),
+                name.fg(self.ctx.color_theme.detail_name_fg),
                 " <".into(),
-                email.fg(self.color_theme.detail_email_fg),
+                email.fg(self.ctx.color_theme.detail_email_fg),
                 "> ".into(),
             ]),
-            Line::raw(date_str),
+            Line::from(date_str.fg(self.ctx.color_theme.detail_date_fg)),
         ]
     }
 
     fn sha_line(&self) -> Line<'_> {
-        Line::raw(self.commit.commit_hash.as_str())
+        Line::from(
+            self.commit
+                .commit_hash
+                .as_str()
+                .fg(self.ctx.color_theme.detail_hash_fg),
+        )
     }
 
     fn parents_line(&self) -> Line<'_> {
@@ -208,7 +214,7 @@ impl CommitDetail<'_> {
         let parents = &self.commit.parent_commit_hashes;
         for (i, hash) in parents
             .iter()
-            .map(|hash| Span::raw(hash.as_short_hash()))
+            .map(|hash| hash.as_short_hash().fg(self.ctx.color_theme.detail_hash_fg))
             .enumerate()
         {
             spans.push(hash);
@@ -223,17 +229,17 @@ impl CommitDetail<'_> {
         let ref_spans = self.refs.iter().filter_map(|r| match r {
             Ref::Branch { name, .. } => Some(
                 Span::raw(name)
-                    .fg(self.color_theme.detail_ref_branch_fg)
+                    .fg(self.ctx.color_theme.detail_ref_branch_fg)
                     .add_modifier(Modifier::BOLD),
             ),
             Ref::RemoteBranch { name, .. } => Some(
                 Span::raw(name)
-                    .fg(self.color_theme.detail_ref_remote_branch_fg)
+                    .fg(self.ctx.color_theme.detail_ref_remote_branch_fg)
                     .add_modifier(Modifier::BOLD),
             ),
             Ref::Tag { name, .. } => Some(
                 Span::raw(name)
-                    .fg(self.color_theme.detail_ref_tag_fg)
+                    .fg(self.ctx.color_theme.detail_ref_tag_fg)
                     .add_modifier(Modifier::BOLD),
             ),
             Ref::Stash { .. } => None,
@@ -271,22 +277,22 @@ impl CommitDetail<'_> {
             .iter()
             .map(|c| match c {
                 FileChange::Add { path } => Line::from(vec![
-                    "A".fg(self.color_theme.detail_file_change_add_fg),
+                    "A".fg(self.ctx.color_theme.detail_file_change_add_fg),
                     " ".into(),
                     path.into(),
                 ]),
                 FileChange::Modify { path } => Line::from(vec![
-                    "M".fg(self.color_theme.detail_file_change_modify_fg),
+                    "M".fg(self.ctx.color_theme.detail_file_change_modify_fg),
                     " ".into(),
                     path.into(),
                 ]),
                 FileChange::Delete { path } => Line::from(vec![
-                    "D".fg(self.color_theme.detail_file_change_delete_fg),
+                    "D".fg(self.ctx.color_theme.detail_file_change_delete_fg),
                     " ".into(),
                     path.into(),
                 ]),
                 FileChange::Move { from, to } => Line::from(vec![
-                    "R".fg(self.color_theme.detail_file_change_move_fg),
+                    "R".fg(self.ctx.color_theme.detail_file_change_move_fg),
                     " ".into(),
                     from.into(),
                     " -> ".into(),
@@ -301,7 +307,7 @@ impl CommitDetail<'_> {
     }
 
     fn divider_line(&self, width: usize) -> Line<'_> {
-        Line::from("─".repeat(width).fg(self.color_theme.divider_fg))
+        Line::from("─".repeat(width).fg(self.ctx.color_theme.divider_fg))
     }
 
     fn update_state(&self, state: &mut CommitDetailState, line_count: usize, area_height: usize) {
@@ -327,4 +333,27 @@ fn has_refs(refs: &[Ref]) -> bool {
             Ref::Branch { .. } | Ref::RemoteBranch { .. } | Ref::Tag { .. }
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case("2024-01-01 01:02:03 +0000", false)]
+    #[case("2024-01-01 01:02:04 +0000", true)]
+    fn test_author_committer_date_comparison_uses_instant(
+        #[case] committer_date: &str,
+        #[case] expected: bool,
+    ) {
+        let commit = Commit {
+            author_date: ZonedDateTime::strptime("%F %T %z", "2024-01-01 10:32:03 +0930").unwrap(),
+            committer_date: ZonedDateTime::strptime("%F %T %z", committer_date).unwrap(),
+            ..Commit::default()
+        };
+
+        assert_eq!(is_author_committer_different(&commit), expected);
+    }
 }
